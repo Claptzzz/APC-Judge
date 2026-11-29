@@ -40,6 +40,12 @@ jobs:
       - name: llaves JWT de desarrollo
         run: pnpm jwt:keys
 
+      # En el runner de GitHub el dueño de la llave tiene un uid distinto de 1000 y el contenedor
+      # de users corre como `node` (uid 1000): con los permisos 600 que deja `jwt:keys` no puede
+      # leer la llave privada montada. Son llaves efímeras de CI, así que 644 es aceptable.
+      - name: permitir que users lea la llave privada
+        run: chmod 644 .secrets/jwt-private.pem
+
       - name: levantar el stack (build + up, espera a healthy)
         run: pnpm stack:up
 

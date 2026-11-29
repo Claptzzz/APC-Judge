@@ -70,6 +70,11 @@ pnpm stack:seed             # problemas de ejemplo: A + B, Suma de un arreglo, S
 pnpm stack:smoke            # opcional: prueba de humo por gRPC (registro → veredictos → scoreboard)
 ```
 
+> **Linux:** el contenedor de users corre como `node` (uid 1000) y `pnpm jwt:keys` deja la llave
+> privada con permisos 600. Si tu usuario no tiene uid 1000 (`id -u`), users no puede leerla y
+> no arranca. La solución en local es `chmod 644 .secrets/jwt-private.pem`, aceptable porque son
+> llaves de desarrollo.
+
 Después abre **<http://localhost:3000>**: el front (nginx) sirve la SPA y hace proxy de
 `/graphql` (HTTP y WebSocket) al BFF. Crea una cuenta o entra con el **admin inicial**, que
 puede crear problemas y contests:
