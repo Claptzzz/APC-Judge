@@ -48,14 +48,14 @@ Notas para la implementación:
 
 ## RPCs que consume
 
-| Servicio                              | RPCs                                                                                      |
-| ------------------------------------- | ----------------------------------------------------------------------------------------- |
-| users (`USERS_GRPC_ADDR`)             | `Register`, `Login`, `GetUser`, `GetUsers`, `GetPublicKey`                                |
-| problems (`PROBLEMS_GRPC_ADDR`)       | `ListProblems`, `GetProblem`, `CreateProblem`, `UpdateProblem`, `CreateTestcaseUploadUrl` |
-| submissions (`SUBMISSIONS_GRPC_ADDR`) | `CreateSubmission`, `GetSubmission`, `ListSubmissions`                                    |
-| ranking (`RANKING_GRPC_ADDR`)         | `CreateContest`, `GetContest`, `ListContests`, `GetScoreboard`, `GetUserStats`            |
-| mcp (`MCP_URL`)                       | MCP `tools/list` y `tools/call` (Streamable HTTP)                                         |
-| Gemini (AI Studio o Vertex AI)        | Function calling: las tools del MCP se declaran como funciones (`GEMINI_MODEL`)           |
+| Servicio                              | RPCs                                                                                                                  |
+| ------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| users (`USERS_GRPC_ADDR`)             | `Register`, `Login`, `GetUser`, `GetUsers`, `GetPublicKey`                                                            |
+| problems (`PROBLEMS_GRPC_ADDR`)       | `ListProblems`, `GetProblem`, `CreateProblem`, `UpdateProblem`, `CreateTestcaseUploadUrl`                             |
+| submissions (`SUBMISSIONS_GRPC_ADDR`) | `CreateSubmission`, `GetSubmission`, `ListSubmissions`                                                                |
+| ranking (`RANKING_GRPC_ADDR`)         | `CreateContest`, `GetContest`, `ListContests`, `GetScoreboard`, `GetUserStats`                                        |
+| mcp (`MCP_URL`)                       | MCP `tools/list` y `tools/call` (Streamable HTTP)                                                                     |
+| Gemini (AI Studio o Vertex AI)        | Function calling: las tools del MCP se declaran como funciones (`GEMINI_MODEL`, respaldo en `GEMINI_FALLBACK_MODELS`) |
 
 ## Eventos
 
@@ -80,6 +80,7 @@ Notas para la implementación:
 | `GOOGLE_CLOUD_PROJECT` · `GOOGLE_CLOUD_LOCATION`                                         | proyecto de GCP · `us-central1` (solo Vertex AI)                         |
 | `GOOGLE_APPLICATION_CREDENTIALS`                                                         | JSON de cuenta de servicio (Vertex AI; vacío = ADC de `gcloud`)          |
 | `GEMINI_MODEL`                                                                           | `gemini-3.8-flash`                                                       |
+| `GEMINI_FALLBACK_MODELS`                                                                 | vacía (modelos de respaldo en orden, separados por coma; ver abajo)      |
 | `LOG_LEVEL`                                                                              | `info`                                                                   |
 
 Con `GOOGLE_GENAI_USE_VERTEXAI=false` el BFF debe exigir `GEMINI_API_KEY`; con `true`,
@@ -97,6 +98,64 @@ Opcionales (no están en `.env.example`; todas tienen valor por defecto):
 | `BFF_ASSISTANT_RATE_LIMIT_PER_MINUTE` | `10`        | Preguntas por usuario y minuto a `askAssistant` (en memoria, por réplica). |
 | `BFF_ASSISTANT_TIMEOUT_MS`            | `30000`     | Tiempo total de una pregunta (MCP + todas las rondas de Gemini).           |
 | `BFF_ASSISTANT_MAX_ROUNDS`            | `5`         | Rondas de function calling antes de pedir una respuesta final sin tools.   |
+| `BFF_ASSISTANT_GEMINI_MAX_RETRIES`    | `2`         | Reintentos por modelo ante errores transitorios de Gemini (0 a 10).        |
+| `BFF_ASSISTANT_GEMINI_RETRY_BASE_MS`  | `1000`      | Base del backoff exponencial entre reintentos.                             |
+| `BFF_ASSISTANT_GEMINI_RETRY_MAX_MS`   | `8000`      | Tope de una espera (≥ la base); un `retryDelay` mayor salta al respaldo.   |
+
+### Modelos de respaldo de Gemini
+
+Cuando Gemini está saturado (429 `RESOURCE_EXHAUSTED`, 503 `UNAVAILABLE`) el asistente
+reintenta y, si el modelo principal sigue fallando, pasa a uno de respaldo. Para configurarlo,
+pon en el `.env` de la raíz (el docker-compose lo pasa al contenedor del BFF):
+
+```sh
+GEMINI_MODEL=gemini-3.8-flash
+# En orden de preferencia, separados por coma. Ejemplo ilustrativo: verifica los ids vigentes
+# en la página de modelos de Google para tu modo (AI Studio o Vertex AI).
+GEMINI_FALLBACK_MODELS=<modelo-respaldo-1>,<modelo-respaldo-2>
+```
+
+- Los modelos de respaldo usan la misma autenticación que el principal (misma API key o mismo
+  proyecto de Vertex AI) y deben soportar function calling. Conviene elegir modelos con cuota
+  propia (otro tamaño u otra versión): en AI Studio los límites de tasa son por modelo, así
+  que un 429 del principal no agota al de respaldo.
+- Se ignoran los espacios, los repetidos y el propio `GEMINI_MODEL`. Vacía = sin respaldo
+  (solo reintentos sobre el principal).
+- Al arrancar se registra `asistente habilitado` con `model` y `fallbackModels`.
+
+Cómo se comporta (`src/assistant/model-chain.ts`):
+
+1. **Transitorios** (reintentables): HTTP 408, 429, 500, 502, 503, 504 y errores de red
+   (`fetch failed`, `ECONNRESET`, `ETIMEDOUT`, `ENOTFOUND`, timeouts de undici…). Cada modelo
+   se intenta hasta `1 + BFF_ASSISTANT_GEMINI_MAX_RETRIES` veces con backoff exponencial y
+   _equal jitter_: el reintento `n` espera entre `½·d` y `d`, con `d = min(base · 2ⁿ, tope)`
+   (por defecto 0,5–1 s y luego 1–2 s). Si un 429 trae `RetryInfo.retryDelay`, se espera al
+   menos eso; si pide más que el tope, se pasa directo al siguiente modelo.
+2. **Permanentes** (400, 401, 403, 404 y cualquier otro error): no se reintentan ni cambian de
+   modelo; `askAssistant` responde `UNAVAILABLE` con el mensaje genérico y el log `error` trae
+   el detalle.
+3. **Respaldo:** agotados los reintentos, se pasa al siguiente modelo de la lista. Aplica a
+   **cada** llamada del ciclo de function calling (también a las rondas posteriores a una
+   tool); una vez que el asistente cambia de modelo, el resto de esa pregunta sigue con el de
+   respaldo (no vuelve a gastar tiempo en el principal saturado). La siguiente pregunta
+   empieza otra vez por `GEMINI_MODEL`.
+4. **Presupuesto:** todo ocurre dentro de `BFF_ASSISTANT_TIMEOUT_MS` (30 s). Nunca se espera
+   más allá del plazo: si la siguiente espera no cabe, se pasa al siguiente modelo sin esperar
+   o, si no quedan, se responde de inmediato. Si el plazo vence durante una llamada, se aborta
+   y se responde el `UNAVAILABLE` de timeout (“tardó más de 30 s”).
+5. **Todos fallan:** `UNAVAILABLE` con “El proveedor de IA (Gemini) está saturado en este
+   momento y no respondió tras varios intentos; reintenta en unos minutos.”.
+
+Observabilidad: cada reintento y cada cambio de modelo dejan un `warn` (`model`, `reason`,
+`attempt`, `delayMs` / `from`, `to`); la línea `respuesta del asistente` incluye el `model` que
+respondió finalmente, `modelVersion`, `retries` y `fallbacks` de toda la pregunta, igual que los
+logs de timeout, error y saturación. En `/metrics`:
+
+| Métrica                            | Labels                                                              |
+| ---------------------------------- | ------------------------------------------------------------------- |
+| `assistant_gemini_retries_total`   | `model`, `reason` (código HTTP o `network`)                         |
+| `assistant_gemini_fallbacks_total` | `from`, `to`                                                        |
+| `assistant_requests_total`         | `outcome` (incluye `saturated` además de `ok`, `error`, `timeout`…) |
 
 ## Implementación
 
@@ -153,7 +212,9 @@ Opcionales (no están en `.env.example`; todas tienen valor por defecto):
   rondas de tools; al llegar al tope se pide una última respuesta con
   `functionCallingConfig.mode = NONE`. El contenido del modelo se devuelve tal cual en cada
   ronda (conserva las _thought signatures_). Una tool que no está en `tools/list` no se
-  ejecuta. Timeout total de 30 s (aborta Gemini y MCP), rate limit de 10 preguntas por minuto
+  ejecuta. Cada llamada a Gemini reintenta los errores transitorios y puede pasar a un modelo
+  de respaldo (ver “Modelos de respaldo de Gemini”); el SDK se usa sin sus `retryOptions` para
+  no duplicar reintentos. Timeout total de 30 s (aborta Gemini, MCP y las esperas), rate limit de 10 preguntas por minuto
   por usuario, mensajes de hasta 4.000 caracteres y los últimos 20 del historial. El prompt de
   sistema (`src/assistant/prompt.ts`) prohíbe entregar soluciones completas o código que
   resuelva el problema.
@@ -188,7 +249,11 @@ docker build -f apps/bff/Dockerfile -t juez-bff .
   (metadata, deadline, opciones del proto-loader, mapeo de códigos).
 - `src/assistant/*.test.ts`: ciclo del asistente con Gemini y MCP mockeados (tope de rondas,
   rate limit, timeout, errores de tools), el adaptador de `@google/genai` y el cliente MCP
-  contra un MCP server v2 real en un puerto local.
+  contra un MCP server v2 real en un puerto local. `model-chain.test.ts` y el bloque de
+  resiliencia de `assistant.service.test.ts`: clasificación de errores, reintento ante 503,
+  429 y red, sin reintento ante 400/401/403/404, backoff con jitter, `RetryInfo`, paso al
+  respaldo en cualquier ronda del ciclo, presupuesto de 30 s (con timers falsos) y el mensaje
+  de proveedor saturado.
 - `src/kafka`, `src/auth`, `src/config`, mappers, escalar y PubSub.
 
 ## Desviaciones de la ficha
@@ -214,7 +279,16 @@ docker build -f apps/bff/Dockerfile -t juez-bff .
 - **`/ready`** agregado (la ficha solo nombraba `/health` y `/metrics`), según la guía de la
   fase 1.
 - **Variables opcionales** `BFF_GRPC_TIMEOUT_MS`, `BFF_GRAPHQL_MAX_DEPTH`,
-  `BFF_ASSISTANT_RATE_LIMIT_PER_MINUTE`, `BFF_ASSISTANT_TIMEOUT_MS` y
-  `BFF_ASSISTANT_MAX_ROUNDS`, con valores por defecto.
+  `BFF_ASSISTANT_RATE_LIMIT_PER_MINUTE`, `BFF_ASSISTANT_TIMEOUT_MS`,
+  `BFF_ASSISTANT_MAX_ROUNDS`, `BFF_ASSISTANT_GEMINI_MAX_RETRIES`,
+  `BFF_ASSISTANT_GEMINI_RETRY_BASE_MS` y `BFF_ASSISTANT_GEMINI_RETRY_MAX_MS`, con valores por
+  defecto. `GEMINI_FALLBACK_MODELS` sí está en `.env.example` (vacía por defecto).
+- **Reintentos y modelos de respaldo de Gemini** (no estaban en la ficha original). Además
+  de 429/503 y red se reintentan 408, 500, 502 y 504, que Google también documenta como
+  transitorios. Un error permanente de un modelo de respaldo (p. ej. un id mal escrito → 404)
+  corta la pregunta en vez de saltar al siguiente: se trata igual que en el principal.
+  Limitación no verificada contra la API real: al cambiar de modelo a mitad del ciclo, el de
+  respaldo recibe las _thought signatures_ que generó el principal; si Gemini las rechazara
+  (400), esa pregunta fallaría con el error genérico.
 - **`ContestProblem.problem` y `Submission.problem` usan `GetProblem` por id** (deduplicado
   con DataLoader): problems no tiene un RPC en lote.

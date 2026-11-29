@@ -256,7 +256,11 @@ sequenceDiagram
    usuario en `Authorization`. El MCP valida el header `Host` (`MCP_ALLOWED_HOSTS`): en el
    docker-compose debe incluir `mcp`.
 3. El BFF llama a Gemini (Google AI Studio con API key, o Vertex AI; modelo `GEMINI_MODEL`)
-   con la conversación y las tools declaradas como funciones.
+   con la conversación y las tools declaradas como funciones. Ante errores transitorios
+   (429, 5xx, red) reintenta con backoff exponencial y jitter y, si el modelo sigue fallando,
+   pasa a los de `GEMINI_FALLBACK_MODELS`, siempre dentro del presupuesto de 30 s de la
+   pregunta; si ninguno responde, `askAssistant` falla con `UNAVAILABLE` y un mensaje de
+   proveedor de IA saturado.
 4. Si Gemini pide una tool, el BFF la ejecuta con `tools/call` en el MCP server.
 5. El MCP server verifica el JWT y llama al servicio correspondiente por gRPC (cliente
    Connect) **propagando el mismo token**: el asistente solo ve lo que el usuario puede ver

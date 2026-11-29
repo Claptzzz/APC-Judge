@@ -62,6 +62,41 @@ describe('loadConfig', () => {
     expect(vertexIncompleto.assistant.disabledReason).toMatch(/GOOGLE_CLOUD_PROJECT/);
   });
 
+  it('modelos de respaldo y reintentos de Gemini', () => {
+    const def = loadConfig(base, 'h');
+    expect(def.assistant.fallbackModels).toEqual([]);
+    expect(def.assistant.retry).toEqual({ maxRetries: 2, baseDelayMs: 1000, maxDelayMs: 8000 });
+
+    const c = loadConfig(
+      {
+        ...base,
+        GEMINI_MODEL: 'principal',
+        GEMINI_FALLBACK_MODELS: ' respaldo-1, principal ,, respaldo-2,respaldo-1 ',
+        BFF_ASSISTANT_GEMINI_MAX_RETRIES: '0',
+        BFF_ASSISTANT_GEMINI_RETRY_BASE_MS: '200',
+        BFF_ASSISTANT_GEMINI_RETRY_MAX_MS: '2000',
+      },
+      'h',
+    );
+    // Sin repetidos ni el principal, en el orden dado.
+    expect(c.assistant.fallbackModels).toEqual(['respaldo-1', 'respaldo-2']);
+    expect(c.assistant.retry).toEqual({ maxRetries: 0, baseDelayMs: 200, maxDelayMs: 2000 });
+
+    expect(() =>
+      loadConfig(
+        {
+          ...base,
+          BFF_ASSISTANT_GEMINI_RETRY_BASE_MS: '5000',
+          BFF_ASSISTANT_GEMINI_RETRY_MAX_MS: '1000',
+        },
+        'h',
+      ),
+    ).toThrow(/BFF_ASSISTANT_GEMINI_RETRY_MAX_MS/);
+    expect(() => loadConfig({ ...base, BFF_ASSISTANT_GEMINI_MAX_RETRIES: '-1' }, 'h')).toThrow(
+      ConfigError,
+    );
+  });
+
   it('variables inválidas → ConfigError con el detalle', () => {
     expect(() => loadConfig({}, 'h')).toThrow(ConfigError);
     try {

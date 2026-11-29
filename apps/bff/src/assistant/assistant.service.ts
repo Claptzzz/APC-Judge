@@ -6,15 +6,26 @@ import type { Logger } from '../logger.js';
 import type { Metrics } from '../metrics.js';
 import type { ChatModel } from './gemini.js';
 import type { McpConnector, McpSession, McpTool } from './mcp.js';
+import { DEFAULT_RETRY_POLICY, ModelChain, ModelsExhaustedError } from './model-chain.js';
+import type { RetryPolicy } from './model-chain.js';
 import { SYSTEM_PROMPT } from './prompt.js';
 import { SlidingWindowRateLimiter } from './rate-limiter.js';
 
 export interface AssistantOptions {
   /** `undefined` = Gemini sin configurar: `askAssistant` responde ASSISTANT_DISABLED. */
   model: ChatModel | undefined;
+  /** Modelos de respaldo, en orden, para cuando el principal sigue saturado tras los reintentos. */
+  fallbackModels?: readonly ChatModel[];
+  /** Reintentos ante errores transitorios de Gemini (por modelo). */
+  retry?: Partial<RetryPolicy>;
+  /** Para tests deterministas del jitter. */
+  random?: () => number;
   mcp: McpConnector;
   logger: Logger;
-  metrics?: Pick<Metrics, 'assistantRequests'>;
+  metrics?: Pick<
+    Metrics,
+    'assistantRequests' | 'assistantGeminiRetries' | 'assistantGeminiFallbacks'
+  >;
   maxRounds: number;
   timeoutMs: number;
   rateLimitPerMinute: number;
@@ -34,6 +45,9 @@ export interface AskInput {
 class AssistantTimeoutError extends Error {
   override name = 'AssistantTimeoutError';
 }
+
+export const SATURATED_MESSAGE =
+  'El proveedor de IA (Gemini) está saturado en este momento y no respondió tras varios intentos; reintenta en unos minutos.';
 
 const FALLBACK_MESSAGE =
   'No pude armar una respuesta con la información disponible. Intenta con una pregunta más específica (por ejemplo, indicando el id de la submission o el problema).';
@@ -63,14 +77,18 @@ export function toContents(history: readonly AssistantMessageInput[], message: s
  * Asistente: Gemini con function calling sobre las tools del MCP server, ejecutadas con la
  * identidad del usuario. Ciclo de hasta `maxRounds` rondas de tools; al llegar al tope se
  * pide una última respuesta sin tools. Todo dentro de un timeout total (`timeoutMs`).
+ * Cada llamada a Gemini pasa por un `ModelChain` (reintentos con backoff y modelos de
+ * respaldo) que respeta ese mismo presupuesto.
  */
 export class AssistantService {
   private readonly limiter: SlidingWindowRateLimiter;
   private readonly maxMessageChars: number;
   private readonly maxHistoryMessages: number;
+  private readonly retryPolicy: RetryPolicy;
 
   constructor(private readonly opts: AssistantOptions) {
     this.limiter = new SlidingWindowRateLimiter(opts.rateLimitPerMinute, 60_000);
+    this.retryPolicy = { ...DEFAULT_RETRY_POLICY, ...opts.retry };
     this.maxMessageChars = opts.maxMessageChars ?? 4_000;
     this.maxHistoryMessages = opts.maxHistoryMessages ?? 20;
   }
@@ -113,6 +131,14 @@ export class AssistantService {
 
     const log = this.opts.logger.child({ requestId: input.requestId, userId: input.userId });
     const controller = new AbortController();
+    const chain = new ModelChain({
+      models: [model, ...(this.opts.fallbackModels ?? [])],
+      policy: this.retryPolicy,
+      deadline: Date.now() + this.opts.timeoutMs,
+      logger: log,
+      ...(this.opts.metrics && { metrics: this.opts.metrics }),
+      ...(this.opts.random && { random: this.opts.random }),
+    });
     const timer = setTimeout(
       () => controller.abort(new AssistantTimeoutError('timeout del asistente')),
       this.opts.timeoutMs,
@@ -135,13 +161,35 @@ export class AssistantService {
         );
       }
       const tools = await session.listTools();
-      const answer = await this.loop(model, session, tools, input, message, signal, log);
+      const answer = await this.loop(chain, session, tools, input, message, signal, log);
       this.count('ok');
       return answer;
     } catch (err) {
+      if (err instanceof ModelsExhaustedError) {
+        this.count('saturated');
+        log.warn(
+          {
+            models: err.models,
+            reason: err.lastReason,
+            retries: chain.retries,
+            fallbacks: chain.fallbacks,
+            err: err.cause,
+          },
+          'Gemini no respondió con ningún modelo tras los reintentos',
+        );
+        throw gqlError(ErrorCode.UNAVAILABLE, SATURATED_MESSAGE);
+      }
       if (controller.signal.aborted) {
         this.count('timeout');
-        log.warn({ timeoutMs: this.opts.timeoutMs }, 'el asistente superó el tiempo máximo');
+        log.warn(
+          {
+            timeoutMs: this.opts.timeoutMs,
+            model: chain.model,
+            retries: chain.retries,
+            fallbacks: chain.fallbacks,
+          },
+          'el asistente superó el tiempo máximo',
+        );
         throw gqlError(
           ErrorCode.UNAVAILABLE,
           `El asistente tardó más de ${Math.round(this.opts.timeoutMs / 1000)} s en responder; reintenta más tarde.`,
@@ -152,7 +200,10 @@ export class AssistantService {
         throw err;
       }
       this.count('error');
-      log.error({ err }, 'error del asistente');
+      log.error(
+        { err, model: chain.model, retries: chain.retries, fallbacks: chain.fallbacks },
+        'error del asistente',
+      );
       throw gqlError(
         ErrorCode.UNAVAILABLE,
         'El asistente no está disponible en este momento; reintenta más tarde.',
@@ -164,7 +215,7 @@ export class AssistantService {
   }
 
   private async loop(
-    model: ChatModel,
+    model: ModelChain,
     session: McpSession,
     tools: McpTool[],
     input: AskInput,
@@ -194,6 +245,8 @@ export class AssistantService {
             modelVersion: turn.modelVersion,
             rounds: round,
             toolCalls: toolCalls.length,
+            retries: model.retries,
+            fallbacks: model.fallbacks,
           },
           'respuesta del asistente',
         );

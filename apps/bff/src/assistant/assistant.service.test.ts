@@ -1,9 +1,15 @@
+import { ApiError } from '@google/genai';
 import type { Content } from '@google/genai';
 import { GraphQLError } from 'graphql';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createMetrics } from '../metrics.js';
 import { silentLogger } from '../test-utils/fixtures.js';
-import { AssistantService, toContents, toFunctionDeclaration } from './assistant.service.js';
+import {
+  AssistantService,
+  SATURATED_MESSAGE,
+  toContents,
+  toFunctionDeclaration,
+} from './assistant.service.js';
 import type { AssistantOptions, AskInput } from './assistant.service.js';
 import type { ChatModel, GenerateParams, ModelTurn } from './gemini.js';
 import type { McpConnector, McpSession, McpTool } from './mcp.js';
@@ -275,11 +281,12 @@ describe('AssistantService', () => {
   it('error de Gemini → UNAVAILABLE y cierra la sesión MCP', async () => {
     const { service, session } = setup([
       async () => {
-        throw Object.assign(new Error('quota'), { status: 429 });
+        throw Object.assign(new Error('forbidden'), { status: 403 });
       },
     ]);
     const err = await service.ask(input()).catch((e: GraphQLError) => e);
     expect((err as GraphQLError).extensions.code).toBe('UNAVAILABLE');
+    expect((err as GraphQLError).message).toMatch(/no está disponible/);
     expect(session.close).toHaveBeenCalled();
   });
 
@@ -338,5 +345,172 @@ describe('SlidingWindowRateLimiter', () => {
     expect(limiter.tryAcquire('a')).toEqual({ allowed: false, retryAfterMs: 900 });
     now = 1001;
     expect(limiter.tryAcquire('a').allowed).toBe(true);
+  });
+});
+
+describe('AssistantService: resiliencia ante errores de Gemini', () => {
+  const apiError = (status: number) =>
+    new ApiError({ message: JSON.stringify({ error: { code: status } }), status });
+
+  type Step = ModelTurn | Error | ((p: GenerateParams) => Promise<ModelTurn>);
+
+  function scripted(name: string, steps: Step[]) {
+    let i = 0;
+    /** Copia de los contenidos de cada llamada (el arreglo se sigue modificando después). */
+    const seen: Content[][] = [];
+    const model = {
+      model: name,
+      generate: vi.fn(async (p: GenerateParams): Promise<ModelTurn> => {
+        seen.push(structuredClone(p.contents));
+        const step = steps[Math.min(i++, steps.length - 1)]!;
+        if (step instanceof Error) throw step;
+        return typeof step === 'function' ? step(p) : step;
+      }),
+    } satisfies ChatModel;
+    return Object.assign(model, { seen });
+  }
+
+  function resilient(
+    primary: ChatModel,
+    fallbackModels: ChatModel[] = [],
+    opts: Partial<AssistantOptions> = {},
+  ) {
+    const session = fakeSession();
+    const metrics = createMetrics({ defaultMetrics: false });
+    const service = new AssistantService({
+      model: primary,
+      fallbackModels,
+      mcp: { connect: vi.fn(async () => session) },
+      logger: silentLogger,
+      metrics,
+      maxRounds: 5,
+      timeoutMs: 30_000,
+      rateLimitPerMinute: 10,
+      retry: { baseDelayMs: 1, maxDelayMs: 4 },
+      random: () => 0.5,
+      ...opts,
+    });
+    return { service, session, metrics };
+  }
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('reintenta ante 503 y responde', async () => {
+    const primary = scripted('principal', [apiError(503), text('listo')]);
+    const { service, metrics } = resilient(primary);
+    await expect(service.ask(input())).resolves.toEqual({ message: 'listo', toolCalls: [] });
+    expect(primary.generate).toHaveBeenCalledTimes(2);
+    expect(
+      await metrics.registry.getSingleMetricAsString('assistant_gemini_retries_total'),
+    ).toContain('model="principal",reason="503",service="bff"} 1');
+  });
+
+  it('reintenta ante 429 y responde', async () => {
+    const primary = scripted('principal', [apiError(429), apiError(429), text('listo')]);
+    const { service } = resilient(primary);
+    await expect(service.ask(input())).resolves.toMatchObject({ message: 'listo' });
+    expect(primary.generate).toHaveBeenCalledTimes(3);
+  });
+
+  it.each([400, 401, 404])('no reintenta ante %i (ni usa el respaldo)', async (status) => {
+    const primary = scripted('principal', [apiError(status), text('no')]);
+    const backup = scripted('respaldo', [text('no')]);
+    const { service, metrics } = resilient(primary, [backup]);
+    const err = await service.ask(input()).catch((e: GraphQLError) => e);
+    expect((err as GraphQLError).extensions.code).toBe('UNAVAILABLE');
+    expect((err as GraphQLError).message).not.toBe(SATURATED_MESSAGE);
+    expect(primary.generate).toHaveBeenCalledTimes(1);
+    expect(backup.generate).not.toHaveBeenCalled();
+    expect(await metrics.registry.getSingleMetricAsString('assistant_requests_total')).toContain(
+      'outcome="error",service="bff"} 1',
+    );
+  });
+
+  it('pasa al modelo de respaldo en cualquier llamada del ciclo, no solo en la primera', async () => {
+    // Ronda 0: el principal pide una tool. Ronda 1: el principal está saturado → respaldo.
+    const primary = scripted('principal', [call('ver_submission', { id: 's1' }), apiError(503)]);
+    const backup = scripted('respaldo', [call('ver_problema', {}), text('Falla en el caso 2.')]);
+    const { service, session, metrics } = resilient(primary, [backup]);
+    const answer = await service.ask(input());
+    expect(answer.message).toBe('Falla en el caso 2.');
+    expect(answer.toolCalls.map((t) => t.name)).toEqual(['ver_submission', 'ver_problema']);
+    expect(session.callTool).toHaveBeenCalledTimes(2);
+    // 1 éxito + 3 intentos fallidos (2 reintentos); después se queda en el respaldo.
+    expect(primary.generate).toHaveBeenCalledTimes(4);
+    expect(backup.generate).toHaveBeenCalledTimes(2);
+    // El respaldo recibe la conversación completa (con el resultado de la primera tool).
+    const sent = backup.seen[0]!;
+    expect(sent.at(-1)!.parts![0]!.functionResponse!.name).toBe('ver_submission');
+    expect(
+      await metrics.registry.getSingleMetricAsString('assistant_gemini_fallbacks_total'),
+    ).toContain('from="principal",to="respaldo",service="bff"} 1');
+  });
+
+  it('si todos los modelos fallan: UNAVAILABLE con el mensaje de proveedor saturado', async () => {
+    const primary = scripted('principal', [apiError(503)]);
+    const backup = scripted('respaldo', [apiError(429)]);
+    const { service, session, metrics } = resilient(primary, [backup]);
+    const err = await service.ask(input()).catch((e: GraphQLError) => e);
+    expect(err).toBeInstanceOf(GraphQLError);
+    expect((err as GraphQLError).extensions.code).toBe('UNAVAILABLE');
+    expect((err as GraphQLError).message).toBe(SATURATED_MESSAGE);
+    expect((err as GraphQLError).message).toMatch(/proveedor de IA.*saturado/);
+    expect(primary.generate).toHaveBeenCalledTimes(3);
+    expect(backup.generate).toHaveBeenCalledTimes(3);
+    expect(session.close).toHaveBeenCalled();
+    expect(await metrics.registry.getSingleMetricAsString('assistant_requests_total')).toContain(
+      'outcome="saturated",service="bff"} 1',
+    );
+  });
+
+  /** Un intento que tarda `ms` (con timers falsos) y luego responde 503; se corta al abortar. */
+  const slow503 =
+    (ms: number) =>
+    (p: GenerateParams): Promise<ModelTurn> =>
+      new Promise((_resolve, reject) => {
+        const t = setTimeout(() => reject(apiError(503)), ms);
+        p.signal.addEventListener('abort', () => {
+          clearTimeout(t);
+          reject(new Error('aborted'));
+        });
+      });
+
+  it('presupuesto de 30 s: los reintentos nunca lo exceden', async () => {
+    vi.useFakeTimers();
+    // Cada intento tarda 12 s: 12 s + espera + 12 s + espera → el tercero se corta a los 30 s.
+    const primary = scripted('principal', [slow503(12_000)]);
+    const { service } = resilient(primary, [], { retry: {} }); // política por defecto
+    const start = Date.now();
+    let settledAt: number | undefined;
+    const result = service.ask(input()).catch((e: GraphQLError) => {
+      settledAt = Date.now();
+      return e;
+    });
+    await vi.advanceTimersByTimeAsync(30_000);
+    const err = await result;
+    expect(settledAt! - start).toBe(30_000);
+    expect((err as GraphQLError).extensions.code).toBe('UNAVAILABLE');
+    expect((err as GraphQLError).message).toMatch(/tardó más de 30 s/);
+    expect(primary.generate).toHaveBeenCalledTimes(3);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('presupuesto de 30 s: si la espera no cabe, no espera y responde saturado antes', async () => {
+    vi.useFakeTimers();
+    const primary = scripted('principal', [slow503(29_600)]);
+    const { service } = resilient(primary, [], { retry: {} });
+    const start = Date.now();
+    let settledAt: number | undefined;
+    const result = service.ask(input()).catch((e: GraphQLError) => {
+      settledAt = Date.now();
+      return e;
+    });
+    await vi.advanceTimersByTimeAsync(30_000);
+    const err = await result;
+    expect(settledAt! - start).toBe(29_600);
+    expect((err as GraphQLError).message).toBe(SATURATED_MESSAGE);
+    expect(primary.generate).toHaveBeenCalledTimes(1);
   });
 });

@@ -54,10 +54,13 @@ async function bootstrap() {
     metrics,
   });
 
-  const { gemini, model, disabledReason } = config.assistant;
+  const { gemini, model, fallbackModels, disabledReason } = config.assistant;
   if (!gemini) logger.warn({ reason: disabledReason }, 'asistente deshabilitado');
+  else logger.info({ model, fallbackModels }, 'asistente habilitado');
   const assistant = new AssistantService({
     model: gemini ? new GeminiChatModel(gemini, model) : undefined,
+    fallbackModels: gemini ? fallbackModels.map((m) => new GeminiChatModel(gemini, m)) : [],
+    retry: config.assistant.retry,
     mcp: new HttpMcpConnector(config.assistant.mcpUrl),
     logger: logger.child({ component: 'assistant' }),
     metrics,

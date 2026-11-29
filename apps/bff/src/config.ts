@@ -3,6 +3,7 @@ import { z } from 'zod';
 
 const port = z.coerce.number().int().min(0).max(65535);
 const positiveInt = z.coerce.number().int().positive();
+const nonNegativeInt = z.coerce.number().int().min(0);
 const nonEmpty = z.string().trim().min(1);
 /** Variable opcional: vacía (`GEMINI_API_KEY=` en .env.example) equivale a no definida. */
 const optionalText = z
@@ -41,6 +42,8 @@ const envSchema = z.object({
   GOOGLE_CLOUD_PROJECT: optionalText,
   GOOGLE_CLOUD_LOCATION: optionalText,
   GEMINI_MODEL: nonEmpty.default('gemini-3.8-flash'),
+  /** Modelos de respaldo separados por coma, en orden; vacía = sin respaldo. */
+  GEMINI_FALLBACK_MODELS: z.string().default(''),
 
   // Opcionales propias del BFF (no están en .env.example; ver la ficha).
   BFF_GRPC_TIMEOUT_MS: positiveInt.default(3000),
@@ -48,6 +51,9 @@ const envSchema = z.object({
   BFF_ASSISTANT_RATE_LIMIT_PER_MINUTE: positiveInt.default(10),
   BFF_ASSISTANT_TIMEOUT_MS: positiveInt.default(30_000),
   BFF_ASSISTANT_MAX_ROUNDS: positiveInt.max(20).default(5),
+  BFF_ASSISTANT_GEMINI_MAX_RETRIES: nonNegativeInt.max(10).default(2),
+  BFF_ASSISTANT_GEMINI_RETRY_BASE_MS: positiveInt.default(1_000),
+  BFF_ASSISTANT_GEMINI_RETRY_MAX_MS: positiveInt.default(8_000),
 });
 
 /** Cómo se autentica el BFF contra Gemini; `undefined` = asistente deshabilitado. */
@@ -77,6 +83,10 @@ export interface Config {
   assistant: {
     mcpUrl: string;
     model: string;
+    /** Modelos de respaldo en orden (sin repetidos ni el principal). */
+    fallbackModels: string[];
+    /** Reintentos ante errores transitorios de Gemini, por modelo. */
+    retry: { maxRetries: number; baseDelayMs: number; maxDelayMs: number };
     gemini: GeminiAuth | undefined;
     /** Por qué está deshabilitado (para el log de arranque). */
     disabledReason: string | undefined;
@@ -141,6 +151,11 @@ export function loadConfig(
     );
   }
   const e = parsed.data;
+  if (e.BFF_ASSISTANT_GEMINI_RETRY_MAX_MS < e.BFF_ASSISTANT_GEMINI_RETRY_BASE_MS) {
+    throw new ConfigError([
+      'BFF_ASSISTANT_GEMINI_RETRY_MAX_MS: debe ser mayor o igual que BFF_ASSISTANT_GEMINI_RETRY_BASE_MS',
+    ]);
+  }
   return {
     nodeEnv: e.NODE_ENV,
     logLevel: e.LOG_LEVEL,
@@ -163,6 +178,14 @@ export function loadConfig(
     assistant: {
       mcpUrl: e.MCP_URL,
       model: e.GEMINI_MODEL,
+      fallbackModels: [...new Set(splitList(e.GEMINI_FALLBACK_MODELS))].filter(
+        (m) => m !== e.GEMINI_MODEL,
+      ),
+      retry: {
+        maxRetries: e.BFF_ASSISTANT_GEMINI_MAX_RETRIES,
+        baseDelayMs: e.BFF_ASSISTANT_GEMINI_RETRY_BASE_MS,
+        maxDelayMs: e.BFF_ASSISTANT_GEMINI_RETRY_MAX_MS,
+      },
       ...geminiAuth(e),
       rateLimitPerMinute: e.BFF_ASSISTANT_RATE_LIMIT_PER_MINUTE,
       timeoutMs: e.BFF_ASSISTANT_TIMEOUT_MS,
