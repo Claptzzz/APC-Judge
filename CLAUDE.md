@@ -65,8 +65,8 @@ en `docs/agents/`.
 
 | Componente  | HTTP (host) | gRPC (host) | Dentro de la red de docker |
 | ----------- | ----------- | ----------- | -------------------------- |
-| web         | 5173        | —           | —                          |
-| bff         | 4000        | —           | —                          |
+| web         | 5173 / 3000 | —           | `web:8080` (nginx)         |
+| bff         | 4000        | —           | `bff:4000`                 |
 | mcp         | 4100        | —           | `mcp:4100` (`/mcp`)        |
 | users       | 8081        | 50051       | `users:50051`              |
 | problems    | 8082        | 50052       | `problems:50052`           |
@@ -80,6 +80,8 @@ en `docs/agents/`.
 | MinIO       | 9000 / 9001 | —           | `minio:9000`               |
 
 (\*) Solo cuando el judge corre fuera de docker; en el stack no publica puertos (2 réplicas).
+web: 5173 es el dev server de Vite; en el stack de docker el front (nginx) se publica en el
+**3000** (`WEB_STACK_PORT`; el 8080 es de Kafka UI) y hace proxy de `/graphql` a `bff:4000`.
 Postgres usa 55432 en el host porque el 5432 suele estar ocupado por un Postgres del sistema.
 
 ## Comandos útiles
@@ -95,12 +97,19 @@ pnpm format:check             # prettier
 # Infraestructura sola (Kafka, Kafka UI, Postgres, Redis, MinIO)
 pnpm infra:up | infra:down | infra:reset      # reset borra los volúmenes
 
-# Infra + backend en docker (profile `apps`; imágenes juez-<servicio>)
+# Sistema completo en docker (profile `apps`; imágenes juez-<servicio>): infra, 6 servicios,
+# bff y web (http://localhost:3000)
 pnpm stack:up                 # build + up, espera a que todo esté healthy (/ready)
 pnpm stack:seed               # seed de problems dentro del stack (idempotente)
 pnpm stack:smoke              # prueba de humo por gRPC (buf curl); exit ≠ 0 si falla
 pnpm stack:logs [servicio]    # logs en vivo
 pnpm stack:down               # baja todo, conserva los volúmenes
+pnpm kafka:clean-bff-groups   # borra los consumer groups vacíos de BFF recreados
+
+# Pruebas end-to-end (Playwright, e2e/) contra el stack levantado y sembrado
+pnpm e2e                      # todo salvo @resiliencia
+pnpm e2e:resiliencia          # detiene y vuelve a levantar el judge
+pnpm e2e:ui
 
 pnpm proto:lint | proto:breaking               # buf
 ```
@@ -114,3 +123,11 @@ Notas del stack:
   seccomp de [`infra/judge/`](infra/judge/README.md) para que `unshare -rn` funcione.
 - `docker compose -p juez exec <servicio> …` para entrar a un contenedor (p. ej.
   `exec ranking node dist/scripts/rebuild.js`).
+- El bff del stack usa `MCP_URL=http://mcp:4100/mcp` (el MCP acepta el host `mcp` por
+  `MCP_ALLOWED_HOSTS`) y toma las variables de Gemini del `.env`; sin key, el asistente
+  responde `ASSISTANT_DISABLED`. Cada réplica del bff usa el consumer group `bff-<hostname>`:
+  al recrear el contenedor queda el group viejo en Kafka (`pnpm kafka:clean-bff-groups`).
+- `pnpm e2e` no corre en `pnpm test` ni en el CI de servicios; el workflow `e2e.yml` (solo
+  `workflow_dispatch`) levanta el stack y lo corre sin Gemini ni resiliencia.
+- Un `pnpm build` en un clon limpio necesita `@juez/contracts` compilado antes del `generate`
+  del bff: `pnpm turbo run build --filter=@juez/contracts` (como hace el CI).

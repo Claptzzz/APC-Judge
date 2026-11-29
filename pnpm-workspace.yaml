@@ -2,6 +2,7 @@ packages:
   - apps/*
   - services/*
   - packages/*
+  - e2e
 
 # pnpm >= 10 bloquea los scripts de instalación por defecto; aquí se decide cada uno.
 allowBuilds:

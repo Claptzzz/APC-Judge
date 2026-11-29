@@ -418,6 +418,70 @@ services:
           "fetch('http://127.0.0.1:4100/ready').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))",
         ]
 
+  # -------------------------------------------------------------------------------------------
+  # Edge: BFF (GraphQL) y front (nginx con los estáticos de Vite)
+  # -------------------------------------------------------------------------------------------
+  bff:
+    <<: *app
+    image: juez-bff
+    build:
+      context: ..
+      dockerfile: apps/bff/Dockerfile
+    # Sin llaves montadas: el BFF no lee archivos .pem, pide la llave pública a users con
+    # GetPublicKey al arrancar (la privada de .secrets/ solo la monta users).
+    depends_on:
+      kafka-init:
+        condition: service_healthy
+    environment:
+      <<: *jwt-verify-env
+      BFF_PORT: 4000
+      # El front del stack (localhost:3000) llama al BFF a través del proxy de nginx (mismo
+      # origen); el de Vite (localhost:5173) puede apuntar directo a este BFF.
+      BFF_CORS_ORIGIN: http://localhost:${WEB_STACK_PORT:-3000},http://localhost:${WEB_PORT:-5173}
+      PROBLEMS_GRPC_ADDR: problems:50052
+      SUBMISSIONS_GRPC_ADDR: submissions:50053
+      RANKING_GRPC_ADDR: ranking:50054
+      KAFKA_BROKERS: kafka:29092
+      BFF_KAFKA_CLIENT_ID: ${BFF_KAFKA_CLIENT_ID:-bff}
+      # Prefijo: el group efectivo es `<prefijo>-<hostname>` (uno por contenedor). Al recrear
+      # el contenedor queda el group anterior vacío en Kafka: `pnpm kafka:clean-bff-groups`.
+      BFF_KAFKA_GROUP_ID: ${BFF_KAFKA_GROUP_ID:-bff}
+      MCP_URL: http://mcp:4100/mcp
+      # Gemini: se toman del .env del host, sin valores por defecto. Sin GEMINI_API_KEY (ni
+      # Vertex AI) el BFF arranca igual y askAssistant responde ASSISTANT_DISABLED.
+      GOOGLE_GENAI_USE_VERTEXAI: ${GOOGLE_GENAI_USE_VERTEXAI:-false}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GOOGLE_CLOUD_PROJECT: ${GOOGLE_CLOUD_PROJECT:-}
+      GOOGLE_CLOUD_LOCATION: ${GOOGLE_CLOUD_LOCATION:-}
+      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-3.8-flash}
+    ports:
+      - '${BFF_PORT:-4000}:4000'
+    healthcheck:
+      <<: *app-healthcheck
+      test:
+        [
+          'CMD',
+          'node',
+          '-e',
+          "fetch('http://127.0.0.1:4000/ready').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))",
+        ]
+
+  web:
+    <<: *app
+    image: juez-web
+    build:
+      context: ..
+      dockerfile: apps/web/Dockerfile
+    # nginx resuelve el upstream en cada request: arranca aunque el BFF no exista todavía.
+    environment:
+      BFF_UPSTREAM: bff:4000
+    ports:
+      # 3000 en el host: el 8080 lo usa Kafka UI (nginx escucha en el 8080 del contenedor).
+      - '${WEB_STACK_PORT:-3000}:8080'
+    healthcheck:
+      <<: *app-healthcheck
+      test: ['CMD', 'wget', '-q', '-O', '/dev/null', 'http://127.0.0.1:8080/healthz']
+
 volumes:
   postgres-data:
   redis-data:

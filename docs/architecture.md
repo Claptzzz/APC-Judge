@@ -8,7 +8,8 @@ Juez online de programación competitiva construido como microservicios en TypeS
 ```mermaid
 flowchart LR
   subgraph Cliente
-    web["web<br/>React + Vite + Apollo"]
+    browser(["Navegador"])
+    web["web<br/>React + Vite + Apollo<br/>(nginx en el stack)"]
   end
 
   subgraph Edge
@@ -36,7 +37,8 @@ flowchart LR
 
   gemini(["Gemini<br/>AI Studio o Vertex AI"])
 
-  web -- "GraphQL HTTP + graphql-ws" --> bff
+  browser -- "SPA" --> web
+  web -- "GraphQL HTTP + graphql-ws<br/>(proxy /graphql)" --> bff
   bff -- gRPC --> users & problems & submissions & ranking
   bff -- "MCP + JWT" --> mcp
   bff -- "function calling" --> gemini
@@ -67,16 +69,16 @@ key = id del agregado).
 
 ## Puertos
 
-| Componente  | HTTP | gRPC  |
-| ----------- | ---- | ----- |
-| web         | 5173 | —     |
-| bff         | 4000 | —     |
-| mcp         | 4100 | —     |
-| users       | 8081 | 50051 |
-| problems    | 8082 | 50052 |
-| submissions | 8083 | 50053 |
-| ranking     | 8084 | 50054 |
-| judge       | 8085 | —     |
+| Componente  | HTTP                              | gRPC  |
+| ----------- | --------------------------------- | ----- |
+| web         | 5173 (Vite) · 3000 (stack, nginx) | —     |
+| bff         | 4000                              | —     |
+| mcp         | 4100                              | —     |
+| users       | 8081                              | 50051 |
+| problems    | 8082                              | 50052 |
+| submissions | 8083                              | 50053 |
+| ranking     | 8084                              | 50054 |
+| judge       | 8085                              | —     |
 
 Infraestructura: Postgres **55432** en el host (`postgres:5432` dentro de la red de docker;
 55432 porque el 5432 suele estar ocupado por un Postgres del sistema), Redis 6379, Kafka 9092 (host; `kafka:29092` dentro de la red
@@ -270,9 +272,9 @@ una BD y un usuario por servicio, sin acceso cruzado), Redis, MinIO + `minio-ini
 (bucket privado `testcases`). En Kubernetes cada servicio tiene su propia instancia de BD
 ([ADR 0005](adr/0005-bd-por-servicio.md)).
 
-El mismo `docker-compose.yml` define los servicios del backend (users, problems, submissions,
-ranking, judge con 2 réplicas y mcp) con el profile `apps`, así `pnpm infra:up` sigue
-levantando solo la infraestructura:
+El mismo `docker-compose.yml` define el sistema completo con el profile `apps` (los servicios
+del backend users, problems, submissions, ranking, judge con 2 réplicas y mcp, más el bff y el
+front), así `pnpm infra:up` sigue levantando solo la infraestructura:
 
 - `pnpm stack:up` construye las imágenes `juez-<servicio>` y levanta infra + servicios, y
   espera a que todos queden healthy (el healthcheck de cada servicio usa `/ready`).
@@ -285,6 +287,69 @@ levantando solo la infraestructura:
   red del sandbox ([infra/judge](../infra/judge/README.md)).
 - `pnpm stack:seed` siembra los problemas de ejemplo y `pnpm stack:smoke` recorre el flujo
   completo por gRPC (registro, login, submissions, veredictos, contest y scoreboard).
+- **web** es la imagen de nginx con los estáticos de Vite, publicada en el host en el **3000**
+  (el 8080 es de Kafka UI). nginx sirve la SPA y hace proxy de `/graphql` (HTTP y WebSocket) a
+  `bff:4000` (`BFF_UPSTREAM`), así el navegador habla con un solo origen y no hace falta CORS.
+- **bff** se publica en el **4000** (para usarlo con el front de Vite en `localhost:5173` o
+  con un cliente GraphQL). Usa las direcciones internas de los servicios, `kafka:29092` y
+  `MCP_URL=http://mcp:4100/mcp`; el MCP acepta ese `Host` porque `MCP_ALLOWED_HOSTS` incluye
+  `mcp`. No monta llaves: pide la pública a users con `GetPublicKey`. Las variables de Gemini
+  salen del `.env` del host, sin valores por defecto; vacías, `askAssistant` responde
+  `ASSISTANT_DISABLED`.
+- **Consumer groups del bff.** Cada réplica consume `submission.judged` con su propio group,
+  `bff-<hostname>` (en docker, el id del contenedor), porque cada una tiene que recibir todos
+  los veredictos para sus propios clientes WebSocket. Al recrear el contenedor (imagen nueva,
+  `--force-recreate`, `--scale bff=N`) el group anterior queda vacío en Kafka hasta que vencen
+  sus offsets (`offsets.retention.minutes`, 7 días). Se ven en Kafka UI; `pnpm
+kafka:clean-bff-groups` borra los vacíos (Kafka no deja borrar uno con miembros).
+- `pnpm e2e` corre las pruebas de Playwright ([`e2e/`](../e2e/README.md)) contra
+  `localhost:3000`.
+
+### Despliegue local (`pnpm stack:up`)
+
+```mermaid
+flowchart LR
+  subgraph Host
+    nav(["Navegador<br/>localhost:3000"])
+    dev(["Vite dev server<br/>localhost:5173 (opcional)"])
+    ops(["Kafka UI :8080 · MinIO :9001<br/>gRPC 50051-50054 · buf curl"])
+  end
+
+  subgraph red["Red de docker (proyecto juez)"]
+    web["web (nginx)<br/>:8080 → host 3000"]
+    bff["bff<br/>:4000 → host 4000"]
+    mcp["mcp<br/>:4100"]
+    users["users<br/>:50051"]
+    problems["problems<br/>:50052"]
+    submissions["submissions<br/>:50053"]
+    ranking["ranking<br/>:50054"]
+    judge["judge × 2<br/>(sin puertos)"]
+    kafka{{"kafka:29092"}}
+    pg[("postgres:5432")]
+    redis[("redis:6379")]
+    minio[("minio:9000")]
+  end
+
+  nav -- "estáticos + /graphql (HTTP y WS)" --> web
+  dev -- "/graphql" --> bff
+  web -- "proxy /graphql" --> bff
+  bff -- gRPC --> users & problems & submissions & ranking
+  bff -- "MCP (Host: mcp)" --> mcp
+  mcp -- gRPC --> problems & submissions & ranking
+  submissions -- gRPC --> problems & ranking
+  ranking -- gRPC --> problems
+  judge -- "GetJudgeSpec" --> problems
+  judge -- "GET prefirmado" --> minio
+  users & problems & submissions & ranking --> pg
+  ranking --> redis
+  problems --> minio
+  users & submissions & judge -. eventos .-> kafka
+  kafka -. eventos .-> ranking & judge & submissions & bff
+  ops -.-> kafka & minio & users
+```
+
+Solo el front (3000), el bff (4000), el mcp (4100), los puertos HTTP y gRPC de los servicios y
+la infraestructura se publican en el host; el judge no publica puertos (2 réplicas).
 
 ## Desviaciones por servicio
 

@@ -15,7 +15,10 @@ este archivo y el frontend genera sus tipos a partir de él.
 `NOT_FOUND`, `BAD_USER_INPUT` (datos inválidos), `CONFLICT` (username, email o slug ya
 usados), `UNAVAILABLE` (un servicio no responde; reintentar más tarde) e
 `INTERNAL_SERVER_ERROR`. Las queries de detalle (`problem`, `submission`, `contest`, `user`)
-devuelven `null` en vez de `NOT_FOUND`.
+devuelven `null` en vez de `NOT_FOUND`. Solo en `askAssistant`: `ASSISTANT_DISABLED` (el
+servidor no tiene Gemini configurado; no es transitorio, no conviene reintentar) y
+`RATE_LIMITED` (demasiadas preguntas seguidas del mismo usuario; `extensions.retryAfterSeconds`
+indica cuántos segundos esperar antes de reintentar).
 
 **Paginación.** Los listados reciben `pageSize` y `pageToken` y devuelven `items` y
 `nextPageToken`; `nextPageToken` es `null` en la última página. Para la siguiente página se
@@ -544,7 +547,10 @@ type Mutation {
   Pregunta al asistente (Gemini con las tools de solo lectura del MCP server). Consulta los
   datos con la identidad del usuario: solo ve lo que el usuario puede ver. `history` son los
   mensajes previos de la conversación, del más antiguo al más reciente, sin incluir
-  `message`. **Acceso:** autenticado.
+  `message`. Errores: `ASSISTANT_DISABLED` si el servidor no tiene Gemini configurado,
+  `RATE_LIMITED` (con `extensions.retryAfterSeconds`) si el usuario superó el límite de
+  preguntas por minuto, `BAD_USER_INPUT` si el mensaje está vacío o es demasiado largo y
+  `UNAVAILABLE` si Gemini o el MCP server no responden a tiempo. **Acceso:** autenticado.
   """
   askAssistant(message: String!, history: [AssistantMessageInput!] = []): AssistantAnswer!
 }

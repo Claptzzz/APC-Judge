@@ -1,0 +1,5 @@
+# Salidas de Playwright (también excluidas de prettier: ver --ignore-path en package.json raíz)
+playwright-report/
+test-results/
+blob-report/
+playwright/.cache/

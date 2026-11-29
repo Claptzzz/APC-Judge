@@ -13,8 +13,8 @@
     "test": "turbo run test",
     "lint": "turbo run lint",
     "typecheck": "turbo run typecheck",
-    "format": "prettier --write .",
-    "format:check": "prettier --check .",
+    "format": "prettier --write . --ignore-path .gitignore --ignore-path .prettierignore --ignore-path e2e/.gitignore",
+    "format:check": "prettier --check . --ignore-path .gitignore --ignore-path .prettierignore --ignore-path e2e/.gitignore",
     "proto:lint": "buf lint",
     "proto:breaking": "buf breaking --against '.git#branch=main'",
     "proto:gen": "turbo run generate --filter=@juez/contracts",
@@ -26,6 +26,10 @@
     "stack:logs": "sh infra/scripts/compose.sh --profile apps logs -f --tail 200",
     "stack:seed": "sh infra/scripts/compose.sh --profile apps exec -T problems node dist/scripts/seed.js",
     "stack:smoke": "sh infra/scripts/smoke-backend.sh",
+    "e2e": "pnpm --filter @juez/e2e run test:e2e",
+    "e2e:resiliencia": "pnpm --filter @juez/e2e run test:e2e:resiliencia",
+    "e2e:ui": "pnpm --filter @juez/e2e run test:e2e:ui",
+    "kafka:clean-bff-groups": "sh infra/scripts/clean-bff-groups.sh",
     "jwt:keys": "sh infra/scripts/gen-jwt-keys.sh"
   },
   "devDependencies": {

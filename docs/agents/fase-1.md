@@ -14,6 +14,9 @@ una sección "Desviaciones de la ficha" del README del servicio.
 - No agregues tu servicio al docker-compose; eso es la fase 2.
 - Evita dependencias con código nativo o scripts de postinstall. Si una es imprescindible,
   repórtala en vez de habilitarla.
+- Si pnpm modifica `pnpm-workspace.yaml` (por ejemplo, al bloquear un script de build, agrega
+  la dependencia a `allowBuilds`), repórtalo; ese cambio no entra en el commit del agente y el
+  CI fallará sin él. Revisa `git status` después de cada `pnpm install`.
 - Usa como referencia los servicios que ya están en `main` (users, problems, judge,
   submissions) para mantener patrones consistentes, pero no los modifiques.
 
