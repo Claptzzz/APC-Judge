@@ -74,6 +74,14 @@ pnpm --filter @juez/web build      # codegen + typecheck + estáticos en dist/
 | `/admin/problems/:slug/edit` | autor/ADMIN  | Editar, publicar y subir casos (`PUT` directo a la URL prefirmada).             |
 | `/admin/contests/new`        | SETTER/ADMIN | Crear contest eligiendo y ordenando problemas del catálogo.                     |
 
+**Markdown** (`src/components/Markdown.tsx`: enunciados, explicaciones de ejemplos, descripción
+de contests, vista previa del formulario de problemas y respuestas del asistente): GFM y
+matemática con `remark-math` + `rehype-katex`, en línea (`$N$`) y en bloque (`$$...$$`). Una
+fórmula inválida se muestra marcada (`.katex-error`) sin romper la página. El HTML crudo se
+descarta (`skipHtml`, sin `rehype-raw`). KaTeX, su CSS y sus fuentes van en el chunk diferido
+de `Markdown`: solo se descargan en las páginas que lo usan, y el navegador pide solo los
+`.woff2` que necesita.
+
 El scoreboard se vuelve a pedir ante `scoreboardUpdated` con un debounce de 1,5 s. Todas las
 vistas tienen estados de carga, vacío y error; los errores se traducen desde
 `extensions.code` (`src/lib/errors.ts`). Tema claro/oscuro/sistema (Tailwind, clase `dark`).

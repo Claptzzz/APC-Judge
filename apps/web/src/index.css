@@ -86,6 +86,14 @@
   .prose-chat pre {
     @apply bg-white/70 dark:bg-zinc-900;
   }
+  /* KaTeX hereda el color del texto; las fórmulas en bloque largas se desplazan en vez de
+     desbordar, y las inválidas (color en línea #cc0000) se leen también en modo oscuro. */
+  .prose-juez .katex-display {
+    @apply overflow-x-auto overflow-y-hidden py-1;
+  }
+  .prose-juez .katex-error {
+    @apply text-red-600! dark:text-red-400!;
+  }
 
   .progress-indeterminate {
     width: 40%;

@@ -102,6 +102,48 @@ describe('Markdown', () => {
     expect(screen.getByRole('link', { name: 'docs' })).toHaveAttribute('target', '_blank');
     expect(container.querySelector('img')).toBeNull();
   });
+
+  it('renderiza matemática en línea con KaTeX', () => {
+    const { container } = render(
+      <Markdown>{'Sea $N$ con $1 \\le N \\le 2 \\cdot 10^5$ y $\\sum a_i$.'}</Markdown>,
+    );
+    const inline = container.querySelectorAll('p .katex');
+    expect(inline).toHaveLength(3);
+    expect(container.querySelector('.katex-display')).toBeNull();
+    // KaTeX incluye MathML con la fuente original para lectores de pantalla.
+    const sources = [...container.querySelectorAll('annotation')].map((a) => a.textContent);
+    expect(sources).toEqual(['N', '1 \\le N \\le 2 \\cdot 10^5', '\\sum a_i']);
+    expect(container.textContent).not.toContain('$');
+  });
+
+  it('renderiza matemática en bloque con KaTeX', () => {
+    const { container } = render(
+      <Markdown>{'Antes\n\n$$\n\\sum_{i=1}^{N} a_i \\le 10^{18}\n$$\n\nDespués'}</Markdown>,
+    );
+    const display = container.querySelector('.katex-display');
+    expect(display).not.toBeNull();
+    expect(display?.querySelector('.katex')).not.toBeNull();
+    expect(container.querySelector('pre')).toBeNull();
+    expect(screen.getByText('Después')).toBeInTheDocument();
+  });
+
+  it('marca una fórmula inválida sin romper el resto del enunciado', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const { container } = render(
+      <Markdown>{'Fórmula rota: $\\frac{1}{$ y otra buena: $x^2$.\n\nSigue el texto.'}</Markdown>,
+    );
+    const error = container.querySelector('.katex-error');
+    expect(error).not.toBeNull();
+    expect(error).toHaveTextContent('\\frac{1}{');
+    expect(container.querySelectorAll('.katex')).toHaveLength(1);
+    expect(screen.getByText('Sigue el texto.')).toBeInTheDocument();
+    warn.mockRestore();
+  });
+
+  it('no interpreta HTML crudo dentro de una fórmula', () => {
+    const { container } = render(<Markdown>{'$<img src=x onerror=alert(1)>$'}</Markdown>);
+    expect(container.querySelector('img')).toBeNull();
+  });
 });
 
 describe('ErrorBoundary', () => {
