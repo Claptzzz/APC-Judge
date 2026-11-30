@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { ConfigError, loadConfig } from './config.js';
+import { ConfigError, DEFAULT_GROQ_MODEL, loadConfig } from './config.js';
 
 const base = { KAFKA_BROKERS: 'localhost:9092' };
 
@@ -14,7 +14,13 @@ describe('loadConfig', () => {
       kafka: { brokers: ['localhost:9092'], clientId: 'bff', groupId: 'bff-bff-7f9c' },
       jwt: { issuer: 'juez-users', audience: 'juez' },
       graphql: { maxDepth: 10, introspection: true },
-      assistant: { mcpUrl: 'http://localhost:4100/mcp', model: 'gemini-3.8-flash', maxRounds: 5 },
+      assistant: {
+        mcpUrl: 'http://localhost:4100/mcp',
+        setting: 'auto',
+        provider: undefined,
+        maxRounds: 5,
+        timeoutMs: 30_000,
+      },
     });
   });
 
@@ -33,7 +39,12 @@ describe('loadConfig', () => {
 
   it('Gemini con API key (AI Studio)', () => {
     const c = loadConfig({ ...base, GEMINI_API_KEY: 'k', GOOGLE_GENAI_USE_VERTEXAI: 'false' }, 'h');
-    expect(c.assistant.gemini).toEqual({ mode: 'api-key', apiKey: 'k' });
+    expect(c.assistant.provider).toEqual({
+      name: 'gemini',
+      auth: { mode: 'api-key', apiKey: 'k' },
+      model: 'gemini-3.8-flash',
+      fallbackModels: [],
+    });
   });
 
   it('Gemini con Vertex AI', () => {
@@ -47,29 +58,33 @@ describe('loadConfig', () => {
       },
       'h',
     );
-    expect(c.assistant.gemini).toEqual({ mode: 'vertex', project: 'p', location: 'us-central1' });
+    expect(c.assistant.provider).toMatchObject({
+      name: 'gemini',
+      auth: { mode: 'vertex', project: 'p', location: 'us-central1' },
+    });
   });
 
   it('sin configuración de Gemini el BFF arranca igual con el asistente deshabilitado', () => {
     const sinKey = loadConfig({ ...base, GEMINI_API_KEY: '' }, 'h');
-    expect(sinKey.assistant.gemini).toBeUndefined();
+    expect(sinKey.assistant.provider).toBeUndefined();
     expect(sinKey.assistant.disabledReason).toMatch(/GEMINI_API_KEY/);
     const vertexIncompleto = loadConfig(
       { ...base, GOOGLE_GENAI_USE_VERTEXAI: 'true', GOOGLE_CLOUD_LOCATION: '' },
       'h',
     );
-    expect(vertexIncompleto.assistant.gemini).toBeUndefined();
+    expect(vertexIncompleto.assistant.provider).toBeUndefined();
     expect(vertexIncompleto.assistant.disabledReason).toMatch(/GOOGLE_CLOUD_PROJECT/);
   });
 
   it('modelos de respaldo y reintentos de Gemini', () => {
     const def = loadConfig(base, 'h');
-    expect(def.assistant.fallbackModels).toEqual([]);
+    expect(def.assistant.provider).toBeUndefined();
     expect(def.assistant.retry).toEqual({ maxRetries: 2, baseDelayMs: 1000, maxDelayMs: 8000 });
 
     const c = loadConfig(
       {
         ...base,
+        GEMINI_API_KEY: 'k',
         GEMINI_MODEL: 'principal',
         GEMINI_FALLBACK_MODELS: ' respaldo-1, principal ,, respaldo-2,respaldo-1 ',
         BFF_ASSISTANT_GEMINI_MAX_RETRIES: '0',
@@ -79,7 +94,11 @@ describe('loadConfig', () => {
       'h',
     );
     // Sin repetidos ni el principal, en el orden dado.
-    expect(c.assistant.fallbackModels).toEqual(['respaldo-1', 'respaldo-2']);
+    expect(c.assistant.provider).toMatchObject({
+      name: 'gemini',
+      model: 'principal',
+      fallbackModels: ['respaldo-1', 'respaldo-2'],
+    });
     expect(c.assistant.retry).toEqual({ maxRetries: 0, baseDelayMs: 200, maxDelayMs: 2000 });
 
     expect(() =>
@@ -95,6 +114,65 @@ describe('loadConfig', () => {
     expect(() => loadConfig({ ...base, BFF_ASSISTANT_GEMINI_MAX_RETRIES: '-1' }, 'h')).toThrow(
       ConfigError,
     );
+  });
+
+  describe('ASSISTANT_PROVIDER', () => {
+    const gemini = { GEMINI_API_KEY: 'gk' };
+    const groq = { GROQ_API_KEY: 'qk' };
+
+    it('auto (por defecto): Groq si hay GROQ_API_KEY, aunque Gemini esté configurado', () => {
+      const c = loadConfig({ ...base, ...gemini, ...groq }, 'h');
+      expect(c.assistant.setting).toBe('auto');
+      expect(c.assistant.provider).toEqual({
+        name: 'groq',
+        apiKey: 'qk',
+        model: DEFAULT_GROQ_MODEL,
+      });
+      expect(c.assistant.disabledReason).toBeUndefined();
+    });
+
+    it('auto: sin GROQ_API_KEY usa Gemini si está configurado', () => {
+      const c = loadConfig({ ...base, ...gemini, GROQ_API_KEY: '' }, 'h');
+      expect(c.assistant.provider).toMatchObject({ name: 'gemini', model: 'gemini-3.8-flash' });
+    });
+
+    it('auto: sin ninguno queda deshabilitado y explica por qué', () => {
+      const c = loadConfig({ ...base, ASSISTANT_PROVIDER: '' }, 'h');
+      expect(c.assistant.setting).toBe('auto');
+      expect(c.assistant.provider).toBeUndefined();
+      expect(c.assistant.disabledReason).toMatch(/GROQ_API_KEY.*GEMINI_API_KEY/);
+    });
+
+    it('groq explícito: usa GROQ_MODEL; sin key queda deshabilitado (no cae a Gemini)', () => {
+      const c = loadConfig(
+        { ...base, ...groq, ASSISTANT_PROVIDER: 'groq', GROQ_MODEL: 'otro/modelo' },
+        'h',
+      );
+      expect(c.assistant.provider).toEqual({ name: 'groq', apiKey: 'qk', model: 'otro/modelo' });
+      const sinKey = loadConfig({ ...base, ...gemini, ASSISTANT_PROVIDER: 'groq' }, 'h');
+      expect(sinKey.assistant.provider).toBeUndefined();
+      expect(sinKey.assistant.disabledReason).toMatch(
+        /ASSISTANT_PROVIDER=groq requiere GROQ_API_KEY/,
+      );
+    });
+
+    it('gemini explícito: ignora GROQ_API_KEY; sin Gemini queda deshabilitado', () => {
+      const c = loadConfig({ ...base, ...gemini, ...groq, ASSISTANT_PROVIDER: 'Gemini' }, 'h');
+      expect(c.assistant.provider).toMatchObject({ name: 'gemini' });
+      const sinGemini = loadConfig({ ...base, ...groq, ASSISTANT_PROVIDER: 'gemini' }, 'h');
+      expect(sinGemini.assistant.provider).toBeUndefined();
+      expect(sinGemini.assistant.disabledReason).toMatch(
+        /ASSISTANT_PROVIDER=gemini.*GEMINI_API_KEY/,
+      );
+    });
+
+    it('GROQ_MODEL vacía usa el modelo por defecto; un valor desconocido es inválido', () => {
+      const c = loadConfig({ ...base, ...groq, GROQ_MODEL: '  ' }, 'h');
+      expect(c.assistant.provider).toMatchObject({ model: DEFAULT_GROQ_MODEL });
+      expect(() => loadConfig({ ...base, ASSISTANT_PROVIDER: 'openai' }, 'h')).toThrow(
+        /ASSISTANT_PROVIDER/,
+      );
+    });
   });
 
   it('variables inválidas → ConfigError con el detalle', () => {

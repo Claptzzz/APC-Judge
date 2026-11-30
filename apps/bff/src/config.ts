@@ -16,6 +16,12 @@ const bool = z
   .optional()
   .transform((v) => v === 'true' || v === '1');
 
+/**
+ * Modelo de Groq por defecto: production en https://console.groq.com/docs/models y con tool use
+ * según https://console.groq.com/docs/tool-use (verificado el 2026-11-30).
+ */
+export const DEFAULT_GROQ_MODEL = 'openai/gpt-oss-120b';
+
 const envSchema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
   LOG_LEVEL: z.enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent']).default('info'),
@@ -37,6 +43,17 @@ const envSchema = z.object({
 
   MCP_URL: z.url().default('http://localhost:4100/mcp'),
 
+  /** `auto`: Groq si hay GROQ_API_KEY; si no, Gemini si está configurado; si no, deshabilitado. */
+  ASSISTANT_PROVIDER: z
+    .string()
+    .trim()
+    .toLowerCase()
+    .transform((v) => v || 'auto')
+    .pipe(z.enum(['auto', 'gemini', 'groq']))
+    .default('auto'),
+  GROQ_API_KEY: optionalText,
+  GROQ_MODEL: optionalText.transform((v) => v ?? DEFAULT_GROQ_MODEL),
+
   GOOGLE_GENAI_USE_VERTEXAI: bool,
   GEMINI_API_KEY: optionalText,
   GOOGLE_CLOUD_PROJECT: optionalText,
@@ -56,9 +73,16 @@ const envSchema = z.object({
   BFF_ASSISTANT_GEMINI_RETRY_MAX_MS: positiveInt.default(8_000),
 });
 
-/** Cómo se autentica el BFF contra Gemini; `undefined` = asistente deshabilitado. */
+/** Cómo se autentica el BFF contra Gemini. */
 export type GeminiAuth =
   { mode: 'api-key'; apiKey: string } | { mode: 'vertex'; project: string; location: string };
+
+export type AssistantProviderSetting = 'auto' | 'gemini' | 'groq';
+
+/** Proveedor activo del asistente con su modelo (y respaldos, solo Gemini). */
+export type AssistantProviderConfig =
+  | { name: 'gemini'; auth: GeminiAuth; model: string; fallbackModels: string[] }
+  | { name: 'groq'; apiKey: string; model: string };
 
 export interface Config {
   nodeEnv: 'development' | 'test' | 'production';
@@ -82,12 +106,12 @@ export interface Config {
   graphql: { maxDepth: number; introspection: boolean };
   assistant: {
     mcpUrl: string;
-    model: string;
-    /** Modelos de respaldo en orden (sin repetidos ni el principal). */
-    fallbackModels: string[];
-    /** Reintentos ante errores transitorios de Gemini, por modelo. */
+    /** Valor de `ASSISTANT_PROVIDER`. */
+    setting: AssistantProviderSetting;
+    /** Proveedor elegido; `undefined` = asistente deshabilitado. */
+    provider: AssistantProviderConfig | undefined;
+    /** Reintentos ante errores transitorios del proveedor, por modelo. */
     retry: { maxRetries: number; baseDelayMs: number; maxDelayMs: number };
-    gemini: GeminiAuth | undefined;
     /** Por qué está deshabilitado (para el log de arranque). */
     disabledReason: string | undefined;
     rateLimitPerMinute: number;
@@ -110,34 +134,71 @@ function splitList(value: string): string[] {
     .filter(Boolean);
 }
 
-function geminiAuth(e: z.infer<typeof envSchema>): {
-  gemini: GeminiAuth | undefined;
-  disabledReason: string | undefined;
-} {
+type Env = z.infer<typeof envSchema>;
+
+function geminiAuth(e: Env): { auth: GeminiAuth } | { disabledReason: string } {
   if (e.GOOGLE_GENAI_USE_VERTEXAI) {
     if (!e.GOOGLE_CLOUD_PROJECT || !e.GOOGLE_CLOUD_LOCATION) {
       return {
-        gemini: undefined,
         disabledReason:
           'GOOGLE_GENAI_USE_VERTEXAI=true requiere GOOGLE_CLOUD_PROJECT y GOOGLE_CLOUD_LOCATION',
       };
     }
     return {
-      gemini: {
-        mode: 'vertex',
-        project: e.GOOGLE_CLOUD_PROJECT,
-        location: e.GOOGLE_CLOUD_LOCATION,
-      },
-      disabledReason: undefined,
+      auth: { mode: 'vertex', project: e.GOOGLE_CLOUD_PROJECT, location: e.GOOGLE_CLOUD_LOCATION },
     };
   }
   if (!e.GEMINI_API_KEY) {
     return {
-      gemini: undefined,
       disabledReason: 'falta GEMINI_API_KEY (o GOOGLE_GENAI_USE_VERTEXAI=true con Vertex AI)',
     };
   }
-  return { gemini: { mode: 'api-key', apiKey: e.GEMINI_API_KEY }, disabledReason: undefined };
+  return { auth: { mode: 'api-key', apiKey: e.GEMINI_API_KEY } };
+}
+
+/**
+ * Elige el proveedor según `ASSISTANT_PROVIDER`. Con un proveedor explícito no se cae al otro:
+ * si falta su configuración, el asistente queda deshabilitado (y el log dice por qué).
+ */
+export function selectProvider(e: Env): {
+  provider: AssistantProviderConfig | undefined;
+  disabledReason: string | undefined;
+} {
+  const groq = (apiKey: string): AssistantProviderConfig => ({
+    name: 'groq',
+    apiKey,
+    model: e.GROQ_MODEL,
+  });
+  const gemini = (auth: GeminiAuth): AssistantProviderConfig => ({
+    name: 'gemini',
+    auth,
+    model: e.GEMINI_MODEL,
+    fallbackModels: [...new Set(splitList(e.GEMINI_FALLBACK_MODELS))].filter(
+      (m) => m !== e.GEMINI_MODEL,
+    ),
+  });
+  switch (e.ASSISTANT_PROVIDER) {
+    case 'groq':
+      return e.GROQ_API_KEY
+        ? { provider: groq(e.GROQ_API_KEY), disabledReason: undefined }
+        : { provider: undefined, disabledReason: 'ASSISTANT_PROVIDER=groq requiere GROQ_API_KEY' };
+    case 'gemini': {
+      const g = geminiAuth(e);
+      return 'auth' in g
+        ? { provider: gemini(g.auth), disabledReason: undefined }
+        : { provider: undefined, disabledReason: `ASSISTANT_PROVIDER=gemini: ${g.disabledReason}` };
+    }
+    case 'auto': {
+      if (e.GROQ_API_KEY) return { provider: groq(e.GROQ_API_KEY), disabledReason: undefined };
+      const g = geminiAuth(e);
+      return 'auth' in g
+        ? { provider: gemini(g.auth), disabledReason: undefined }
+        : {
+            provider: undefined,
+            disabledReason: `ASSISTANT_PROVIDER=auto sin proveedor configurado: falta GROQ_API_KEY y ${g.disabledReason}`,
+          };
+    }
+  }
 }
 
 export function loadConfig(
@@ -177,16 +238,13 @@ export function loadConfig(
     graphql: { maxDepth: e.BFF_GRAPHQL_MAX_DEPTH, introspection: e.NODE_ENV !== 'production' },
     assistant: {
       mcpUrl: e.MCP_URL,
-      model: e.GEMINI_MODEL,
-      fallbackModels: [...new Set(splitList(e.GEMINI_FALLBACK_MODELS))].filter(
-        (m) => m !== e.GEMINI_MODEL,
-      ),
+      setting: e.ASSISTANT_PROVIDER,
+      ...selectProvider(e),
       retry: {
         maxRetries: e.BFF_ASSISTANT_GEMINI_MAX_RETRIES,
         baseDelayMs: e.BFF_ASSISTANT_GEMINI_RETRY_BASE_MS,
         maxDelayMs: e.BFF_ASSISTANT_GEMINI_RETRY_MAX_MS,
       },
-      ...geminiAuth(e),
       rateLimitPerMinute: e.BFF_ASSISTANT_RATE_LIMIT_PER_MINUTE,
       timeoutMs: e.BFF_ASSISTANT_TIMEOUT_MS,
       maxRounds: e.BFF_ASSISTANT_MAX_ROUNDS,

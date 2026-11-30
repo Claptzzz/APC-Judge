@@ -54,9 +54,9 @@ describe('GeminiChatModel', () => {
     const model = new GeminiChatModel({ mode: 'api-key', apiKey: 'k' }, 'gemini-x');
     const signal = new AbortController().signal;
     const turn = await model.generate({
-      contents: [{ role: 'user', parts: [{ text: 'hola' }] }],
+      messages: [{ role: 'user', text: 'hola' }],
       systemInstruction: 'sys',
-      functionDeclarations: [{ name: 'ver_submission', parametersJsonSchema: { type: 'object' } }],
+      tools: [{ name: 'ver_submission', description: '', parameters: { type: 'object' } }],
       forceText: false,
       signal,
     });
@@ -69,7 +69,11 @@ describe('GeminiChatModel', () => {
         tools: [
           {
             functionDeclarations: [
-              { name: 'ver_submission', parametersJsonSchema: { type: 'object' } },
+              {
+                name: 'ver_submission',
+                description: '',
+                parametersJsonSchema: { type: 'object' },
+              },
             ],
           },
         ],
@@ -77,7 +81,9 @@ describe('GeminiChatModel', () => {
       },
     });
     expect(turn.text).toBe('Voy a revisar tu submission.');
-    expect(turn.functionCalls).toEqual([{ name: 'ver_submission', args: { id: 's1' } }]);
+    expect(turn.toolCalls).toEqual([{ name: 'ver_submission', args: { id: 's1' } }]);
+    // El contenido nativo se guarda para devolvérselo tal cual a Gemini (thought signatures).
+    expect(turn.native).toMatchObject({ provider: 'gemini', value: { role: 'model' } });
     expect(turn.modelVersion).toBe('gemini-x-001');
   });
 
@@ -86,9 +92,9 @@ describe('GeminiChatModel', () => {
     const model = new GeminiChatModel({ mode: 'api-key', apiKey: 'k' }, 'gemini-x');
     const signal = new AbortController().signal;
     await model.generate({
-      contents: [],
+      messages: [],
       systemInstruction: 's',
-      functionDeclarations: [{ name: 'a' }],
+      tools: [{ name: 'a', description: '', parameters: {} }],
       forceText: true,
       signal,
     });
@@ -96,9 +102,9 @@ describe('GeminiChatModel', () => {
       functionCallingConfig: { mode: 'NONE' },
     });
     const empty = await model.generate({
-      contents: [],
+      messages: [],
       systemInstruction: 's',
-      functionDeclarations: [],
+      tools: [],
       forceText: false,
       signal,
     });
@@ -107,10 +113,57 @@ describe('GeminiChatModel', () => {
       abortSignal: signal,
     });
     expect(empty).toEqual({
-      content: undefined,
-      functionCalls: [],
+      native: undefined,
+      toolCalls: [],
       text: '',
       modelVersion: undefined,
     });
+  });
+});
+
+describe('traducción a contenidos de Gemini', () => {
+  it('reconstruye un turno sin contenido nativo y traduce los resultados de tools', async () => {
+    const { toContents } = await import('./gemini.js');
+    expect(
+      toContents([
+        { role: 'user', text: 'hola' },
+        { role: 'assistant', text: '', toolCalls: [] },
+        {
+          role: 'assistant',
+          text: 'reviso',
+          toolCalls: [
+            { id: 'c1', name: 'ver_submission', args: { id: 's1' } },
+            { name: 'ver_problema', args: {} },
+          ],
+          // Un turno nativo de otro proveedor no se usa.
+          native: { provider: 'groq', value: { role: 'assistant' } },
+        },
+        {
+          role: 'tool',
+          results: [
+            { id: 'c1', name: 'ver_submission', isError: false, content: 'WA' },
+            { name: 'ver_problema', isError: true, content: 'no existe' },
+          ],
+        },
+      ]),
+    ).toEqual([
+      { role: 'user', parts: [{ text: 'hola' }] },
+      { role: 'model', parts: [{ text: '' }] },
+      {
+        role: 'model',
+        parts: [
+          { text: 'reviso' },
+          { functionCall: { id: 'c1', name: 'ver_submission', args: { id: 's1' } } },
+          { functionCall: { name: 'ver_problema', args: {} } },
+        ],
+      },
+      {
+        role: 'user',
+        parts: [
+          { functionResponse: { id: 'c1', name: 'ver_submission', response: { output: 'WA' } } },
+          { functionResponse: { name: 'ver_problema', response: { error: 'no existe' } } },
+        ],
+      },
+    ]);
   });
 });

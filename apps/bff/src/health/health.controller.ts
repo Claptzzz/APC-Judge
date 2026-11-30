@@ -6,7 +6,7 @@ import { CONSUMER, METRICS, VERIFIER } from '../tokens.js';
 
 /**
  * `/health`: el proceso está vivo. `/ready`: llave pública de users cargada y consumidor de
- * `submission.judged` unido a su grupo. Gemini y el MCP server no afectan `/ready` (si
+ * `submission.judged` unido a su grupo. El proveedor de IA y el MCP server no afectan `/ready` (si
  * fallan, solo `askAssistant` responde con error).
  */
 @Controller()

@@ -2,15 +2,15 @@ import { ApiError } from '@google/genai';
 import { describe, expect, it, vi } from 'vitest';
 import { createMetrics } from '../metrics.js';
 import { silentLogger } from '../test-utils/fixtures.js';
-import type { ChatModel, GenerateParams, ModelTurn } from './gemini.js';
 import {
   abortableSleep,
-  classifyGeminiError,
+  classifyModelError,
   ModelChain,
   ModelsExhaustedError,
   parseRetryDelayMs,
 } from './model-chain.js';
 import type { ModelChainOptions } from './model-chain.js';
+import type { ChatModel, GenerateParams, ModelTurn } from './provider.js';
 
 const apiError = (status: number, body: unknown = { error: { code: status } }) =>
   new ApiError({ message: JSON.stringify(body), status });
@@ -33,8 +33,8 @@ const networkError = () =>
   });
 
 const turn = (t: string): ModelTurn => ({
-  content: { role: 'model', parts: [{ text: t }] },
-  functionCalls: [],
+  native: { provider: 'gemini', value: { role: 'model', parts: [{ text: t }] } },
+  toolCalls: [],
   text: t,
   modelVersion: undefined,
 });
@@ -49,13 +49,13 @@ function fakeModel(name: string, steps: Step[]) {
     if (step instanceof Error) throw step;
     return step;
   });
-  return { model: name, generate } satisfies ChatModel;
+  return { provider: 'gemini' as const, model: name, generate } satisfies ChatModel;
 }
 
 const params = (signal = new AbortController().signal): GenerateParams => ({
-  contents: [],
+  messages: [],
   systemInstruction: 's',
-  functionDeclarations: [],
+  tools: [],
   forceText: false,
   signal,
 });
@@ -80,43 +80,43 @@ function chainOf(models: ChatModel[], overrides: Partial<ModelChainOptions> = {}
   return { chain, sleep, metrics, advance: (ms: number) => (now += ms) };
 }
 
-describe('classifyGeminiError', () => {
+describe('classifyModelError', () => {
   it.each([408, 429, 500, 502, 503, 504])('HTTP %i es transitorio', (status) => {
-    expect(classifyGeminiError(apiError(status))).toEqual({
+    expect(classifyModelError(apiError(status))).toEqual({
       kind: 'transient',
       reason: String(status),
     });
   });
 
   it.each([400, 401, 403, 404, 422])('HTTP %i es permanente', (status) => {
-    expect(classifyGeminiError(apiError(status))).toEqual({
+    expect(classifyModelError(apiError(status))).toEqual({
       kind: 'permanent',
       reason: String(status),
     });
   });
 
   it('errores de red son transitorios', () => {
-    expect(classifyGeminiError(networkError())).toEqual({ kind: 'transient', reason: 'network' });
-    expect(classifyGeminiError(new TypeError('fetch failed'))).toEqual({
+    expect(classifyModelError(networkError())).toEqual({ kind: 'transient', reason: 'network' });
+    expect(classifyModelError(new TypeError('fetch failed'))).toEqual({
       kind: 'transient',
       reason: 'network',
     });
     expect(
-      classifyGeminiError(Object.assign(new Error('x'), { code: 'UND_ERR_CONNECT_TIMEOUT' })),
+      classifyModelError(Object.assign(new Error('x'), { code: 'UND_ERR_CONNECT_TIMEOUT' })),
     ).toEqual({ kind: 'transient', reason: 'network' });
   });
 
   it('lo desconocido es permanente', () => {
-    expect(classifyGeminiError(new Error('boom'))).toEqual({
+    expect(classifyModelError(new Error('boom'))).toEqual({
       kind: 'permanent',
       reason: 'unknown',
     });
-    expect(classifyGeminiError('texto')).toEqual({ kind: 'permanent', reason: 'unknown' });
-    expect(classifyGeminiError(null)).toEqual({ kind: 'permanent', reason: 'unknown' });
+    expect(classifyModelError('texto')).toEqual({ kind: 'permanent', reason: 'unknown' });
+    expect(classifyModelError(null)).toEqual({ kind: 'permanent', reason: 'unknown' });
   });
 
   it('un 429 con RetryInfo trae la espera sugerida', () => {
-    expect(classifyGeminiError(quota('2.5s'))).toEqual({
+    expect(classifyModelError(quota('2.5s'))).toEqual({
       kind: 'transient',
       reason: '429',
       retryAfterMs: 2500,
@@ -144,8 +144,8 @@ describe('ModelChain', () => {
     expect(sleep.mock.calls.map((c) => c[0])).toEqual([750, 1500]);
     expect(chain).toMatchObject({ retries: 2, fallbacks: 0, model: 'principal' });
     expect(
-      await metrics.registry.getSingleMetricAsString('assistant_gemini_retries_total'),
-    ).toContain('model="principal",reason="503",service="bff"} 2');
+      await metrics.registry.getSingleMetricAsString('assistant_model_retries_total'),
+    ).toContain('provider="gemini",model="principal",reason="503",service="bff"} 2');
   });
 
   it('reintenta ante 429 y ante errores de red', async () => {
@@ -153,7 +153,7 @@ describe('ModelChain', () => {
     const { chain, metrics } = chainOf([primary]);
     await expect(chain.generate(params())).resolves.toEqual(turn('ok'));
     expect(chain.retries).toBe(2);
-    const text = await metrics.registry.getSingleMetricAsString('assistant_gemini_retries_total');
+    const text = await metrics.registry.getSingleMetricAsString('assistant_model_retries_total');
     expect(text).toContain('reason="429",service="bff"} 1');
     expect(text).toContain('reason="network",service="bff"} 1');
   });
@@ -180,8 +180,8 @@ describe('ModelChain', () => {
     await expect(chain.generate(params())).resolves.toEqual(turn('dos'));
     expect(primary.generate).toHaveBeenCalledTimes(3);
     expect(
-      await metrics.registry.getSingleMetricAsString('assistant_gemini_fallbacks_total'),
-    ).toContain('from="principal",to="respaldo",service="bff"} 1');
+      await metrics.registry.getSingleMetricAsString('assistant_model_fallbacks_total'),
+    ).toContain('provider="gemini",from="principal",to="respaldo",service="bff"} 1');
   });
 
   it('el respaldo también reintenta y, si todos fallan, ModelsExhaustedError', async () => {

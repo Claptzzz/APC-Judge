@@ -1,22 +1,28 @@
-import type { Content, FunctionDeclaration, Part } from '@google/genai';
 import { GraphQLError } from 'graphql';
 import type { AssistantAnswer, AssistantMessageInput, AssistantToolCall } from '../gen/graphql.js';
 import { ErrorCode, gqlError } from '../grpc/errors.js';
 import type { Logger } from '../logger.js';
 import type { Metrics } from '../metrics.js';
-import type { ChatModel } from './gemini.js';
 import type { McpConnector, McpSession, McpTool } from './mcp.js';
 import { DEFAULT_RETRY_POLICY, ModelChain, ModelsExhaustedError } from './model-chain.js';
 import type { RetryPolicy } from './model-chain.js';
+import { PROVIDER_LABELS, toToolSpec } from './provider.js';
+import type { ChatMessage, ChatModel, ProviderName, ToolResult } from './provider.js';
 import { SYSTEM_PROMPT } from './prompt.js';
 import { SlidingWindowRateLimiter } from './rate-limiter.js';
 
 export interface AssistantOptions {
-  /** `undefined` = Gemini sin configurar: `askAssistant` responde ASSISTANT_DISABLED. */
+  /**
+   * Modelo del proveedor activo (Gemini o Groq). `undefined` = ningún proveedor configurado:
+   * `askAssistant` responde ASSISTANT_DISABLED.
+   */
   model: ChatModel | undefined;
-  /** Modelos de respaldo, en orden, para cuando el principal sigue saturado tras los reintentos. */
+  /**
+   * Modelos de respaldo del mismo proveedor, en orden, para cuando el principal sigue saturado
+   * tras los reintentos.
+   */
   fallbackModels?: readonly ChatModel[];
-  /** Reintentos ante errores transitorios de Gemini (por modelo). */
+  /** Reintentos ante errores transitorios del proveedor (por modelo). */
   retry?: Partial<RetryPolicy>;
   /** Para tests deterministas del jitter. */
   random?: () => number;
@@ -24,12 +30,12 @@ export interface AssistantOptions {
   logger: Logger;
   metrics?: Pick<
     Metrics,
-    'assistantRequests' | 'assistantGeminiRetries' | 'assistantGeminiFallbacks'
+    'assistantRequests' | 'assistantModelRetries' | 'assistantModelFallbacks'
   >;
   maxRounds: number;
   timeoutMs: number;
   rateLimitPerMinute: number;
-  /** Límites de entrada (protegen la cuota de Gemini). */
+  /** Límites de entrada (protegen la cuota del proveedor). */
   maxMessageChars?: number;
   maxHistoryMessages?: number;
 }
@@ -46,39 +52,39 @@ class AssistantTimeoutError extends Error {
   override name = 'AssistantTimeoutError';
 }
 
-export const SATURATED_MESSAGE =
-  'El proveedor de IA (Gemini) está saturado en este momento y no respondió tras varios intentos; reintenta en unos minutos.';
+/** Mensaje de `UNAVAILABLE` cuando el proveedor sigue saturado tras reintentos y respaldos. */
+export function saturatedMessage(provider: ProviderName): string {
+  return `El proveedor de IA (${PROVIDER_LABELS[provider]}) está saturado en este momento y no respondió tras varios intentos; reintenta en unos minutos.`;
+}
+
+/** Mensaje de saturación de Gemini (se conserva por compatibilidad). */
+export const SATURATED_MESSAGE = saturatedMessage('gemini');
 
 const FALLBACK_MESSAGE =
   'No pude armar una respuesta con la información disponible. Intenta con una pregunta más específica (por ejemplo, indicando el id de la submission o el problema).';
 
-/** Tool del MCP → function declaration de Gemini (JSON Schema tal cual, sin `$schema`). */
-export function toFunctionDeclaration(tool: McpTool): FunctionDeclaration {
-  const { $schema: _ignored, ...schema } = tool.inputSchema;
-  return {
-    name: tool.name,
-    description: tool.description ?? '',
-    parametersJsonSchema: schema,
-  };
-}
-
-/** Historial del cliente → contenidos de Gemini (USER → user, ASSISTANT → model). */
-export function toContents(history: readonly AssistantMessageInput[], message: string): Content[] {
+/** Historial del cliente + pregunta → mensajes neutros (USER → user, ASSISTANT → assistant). */
+export function toMessages(
+  history: readonly AssistantMessageInput[],
+  message: string,
+): ChatMessage[] {
   return [
-    ...history.map((m) => ({
-      role: m.role === 'ASSISTANT' ? 'model' : 'user',
-      parts: [{ text: m.content }],
-    })),
-    { role: 'user', parts: [{ text: message }] },
+    ...history.map((m): ChatMessage =>
+      m.role === 'ASSISTANT'
+        ? { role: 'assistant', text: m.content, toolCalls: [] }
+        : { role: 'user', text: m.content },
+    ),
+    { role: 'user', text: message },
   ];
 }
 
 /**
- * Asistente: Gemini con function calling sobre las tools del MCP server, ejecutadas con la
- * identidad del usuario. Ciclo de hasta `maxRounds` rondas de tools; al llegar al tope se
- * pide una última respuesta sin tools. Todo dentro de un timeout total (`timeoutMs`).
- * Cada llamada a Gemini pasa por un `ModelChain` (reintentos con backoff y modelos de
- * respaldo) que respeta ese mismo presupuesto.
+ * Asistente: un modelo con tool calling (Gemini o Groq, detrás de `ChatModel`) sobre las tools
+ * del MCP server, ejecutadas con la identidad del usuario. El ciclo es uno solo para todos los
+ * proveedores: tools del MCP → modelo → ejecución de tools → respuesta, con hasta `maxRounds`
+ * rondas de tools; al llegar al tope se pide una última respuesta sin tools. Todo dentro de un
+ * timeout total (`timeoutMs`). Cada llamada al modelo pasa por un `ModelChain` (reintentos con
+ * backoff y modelos de respaldo) que respeta ese mismo presupuesto.
  */
 export class AssistantService {
   private readonly limiter: SlidingWindowRateLimiter;
@@ -97,13 +103,18 @@ export class AssistantService {
     return this.opts.model !== undefined;
   }
 
+  /** Proveedor activo (`undefined` = deshabilitado). */
+  get provider(): ProviderName | undefined {
+    return this.opts.model?.provider;
+  }
+
   async ask(input: AskInput): Promise<AssistantAnswer> {
     const model = this.opts.model;
     if (!model) {
       this.count('disabled');
       throw gqlError(
         ErrorCode.ASSISTANT_DISABLED,
-        'El asistente no está habilitado en este servidor (falta la configuración de Gemini).',
+        'El asistente no está habilitado en este servidor (falta configurar un proveedor de IA: Groq o Gemini).',
       );
     }
     const message = input.message.trim();
@@ -169,21 +180,23 @@ export class AssistantService {
         this.count('saturated');
         log.warn(
           {
+            provider: model.provider,
             models: err.models,
             reason: err.lastReason,
             retries: chain.retries,
             fallbacks: chain.fallbacks,
             err: err.cause,
           },
-          'Gemini no respondió con ningún modelo tras los reintentos',
+          `${PROVIDER_LABELS[model.provider]} no respondió con ningún modelo tras los reintentos`,
         );
-        throw gqlError(ErrorCode.UNAVAILABLE, SATURATED_MESSAGE);
+        throw gqlError(ErrorCode.UNAVAILABLE, saturatedMessage(model.provider));
       }
       if (controller.signal.aborted) {
         this.count('timeout');
         log.warn(
           {
             timeoutMs: this.opts.timeoutMs,
+            provider: chain.provider,
             model: chain.model,
             retries: chain.retries,
             fallbacks: chain.fallbacks,
@@ -201,7 +214,13 @@ export class AssistantService {
       }
       this.count('error');
       log.error(
-        { err, model: chain.model, retries: chain.retries, fallbacks: chain.fallbacks },
+        {
+          err,
+          provider: chain.provider,
+          model: chain.model,
+          retries: chain.retries,
+          fallbacks: chain.fallbacks,
+        },
         'error del asistente',
       );
       throw gqlError(
@@ -217,70 +236,83 @@ export class AssistantService {
   private async loop(
     model: ModelChain,
     session: McpSession,
-    tools: McpTool[],
+    mcpTools: McpTool[],
     input: AskInput,
     message: string,
     signal: AbortSignal,
     log: Logger,
   ): Promise<AssistantAnswer> {
-    const declarations = tools.map(toFunctionDeclaration);
+    const tools = mcpTools.map(toToolSpec);
     const toolNames = new Set(tools.map((t) => t.name));
-    const contents = toContents(input.history.slice(-this.maxHistoryMessages), message);
+    const messages = toMessages(input.history.slice(-this.maxHistoryMessages), message);
     const toolCalls: AssistantToolCall[] = [];
+    const started = Date.now();
 
     for (let round = 0; ; round++) {
       const forceText = round >= this.opts.maxRounds;
       const turn = await model.generate({
-        contents,
+        messages,
         systemInstruction: SYSTEM_PROMPT,
-        functionDeclarations: declarations,
+        tools,
         forceText,
         signal,
       });
 
-      if (forceText || turn.functionCalls.length === 0) {
+      if (forceText || turn.toolCalls.length === 0) {
         log.info(
           {
+            provider: model.provider,
             model: model.model,
             modelVersion: turn.modelVersion,
             rounds: round,
             toolCalls: toolCalls.length,
+            tools: toolCalls.map((t) => t.name),
             retries: model.retries,
             fallbacks: model.fallbacks,
+            durationMs: Date.now() - started,
           },
           'respuesta del asistente',
         );
         return { message: turn.text.trim() || FALLBACK_MESSAGE, toolCalls };
       }
 
-      if (turn.content) contents.push(turn.content);
-      const responses: Part[] = [];
-      for (const call of turn.functionCalls) {
-        const name = call.name ?? '';
-        const args = call.args ?? {};
+      messages.push({
+        role: 'assistant',
+        text: turn.text,
+        toolCalls: turn.toolCalls,
+        native: turn.native,
+      });
+      const results: ToolResult[] = [];
+      for (const call of turn.toolCalls) {
+        const { name, args } = call;
         let isError: boolean;
-        let response: Record<string, unknown>;
+        let content: string;
         if (!toolNames.has(name)) {
           isError = true;
-          response = { error: `La herramienta ${name} no existe.` };
+          content = `La herramienta ${name} no existe.`;
+        } else if (call.invalidArgs !== undefined) {
+          isError = true;
+          content = 'Los argumentos no son un objeto JSON válido.';
         } else {
           try {
             const result = await session.callTool(name, args);
             isError = result.isError;
-            response = isError ? { error: result.text } : { output: result.text };
+            content = result.text;
           } catch (err) {
             if (signal.aborted) throw err;
             log.warn({ err, tool: name }, 'falló la llamada a la tool del MCP');
             isError = true;
-            response = { error: 'No se pudo consultar la herramienta en este momento.' };
+            content = 'No se pudo consultar la herramienta en este momento.';
           }
         }
-        toolCalls.push({ name, arguments: JSON.stringify(args), isError });
-        responses.push({
-          functionResponse: { ...(call.id ? { id: call.id } : {}), name, response },
+        toolCalls.push({
+          name,
+          arguments: call.invalidArgs ?? JSON.stringify(args),
+          isError,
         });
+        results.push({ ...(call.id ? { id: call.id } : {}), name, isError, content });
       }
-      contents.push({ role: 'user', parts: responses });
+      messages.push({ role: 'tool', results });
     }
   }
 

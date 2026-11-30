@@ -2,7 +2,7 @@
   "name": "@juez/bff",
   "version": "0.0.0",
   "private": true,
-  "description": "BFF del juez online: API GraphQL (HTTP + graphql-ws) sobre los servicios gRPC y el asistente (Gemini + MCP)",
+  "description": "BFF del juez online: API GraphQL (HTTP + graphql-ws) sobre los servicios gRPC y el asistente (Groq o Gemini + MCP)",
   "type": "module",
   "main": "./dist/main.js",
   "files": [
@@ -35,6 +35,7 @@
     "dataloader": "2.2.3",
     "graphql": "16.15.0",
     "graphql-ws": "6.4.1",
+    "groq-sdk": "1.6.0",
     "jose": "6.2.17",
     "kafkajs": "2.2.4",
     "pino": "10.4.0",

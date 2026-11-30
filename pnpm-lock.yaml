@@ -229,6 +229,9 @@ importers:
       graphql-ws:
         specifier: 6.4.1
         version: 6.4.1(graphql@16.15.0)(ws@8.22.1)
+      groq-sdk:
+        specifier: 1.6.0
+        version: 1.6.0
       jose:
         specifier: 6.2.17
         version: 6.2.17
@@ -3581,6 +3584,10 @@ packages:
   graphql@16.15.0:
     resolution: {integrity: sha512-32kz9FecohDiC/tgcViwnRXM7HFBVTPiW7pHO+DikKOI5KjhU/jNULOReXsrFqt2WAYbE9xFXsTffJw6iTO8qw==}
     engines: {node: ^12.22.0 || ^14.16.0 || ^16.0.0 || >=17.0.0}
+
+  groq-sdk@1.6.0:
+    resolution: {integrity: sha512-ggMgo6n84aZdNObgkSbSxWrdAq4wABsViIRb5e4N15bMUtDLZVhqlgZOI7X4TeqdBMdaVUOuUdZxAZIp06u0vw==}
+    hasBin: true
 
   has-property-descriptors@1.0.2:
     resolution: {integrity: sha512-55JNKuIW+vq4Ke1BjOTjM2YctQIvCT7GFzHwmfZPGo5wnrgkid0YQtnAleFSqumZm4az3n2BS+erby5ipJdgrg==}
@@ -8090,6 +8097,8 @@ snapshots:
       ws: 8.22.1
 
   graphql@16.15.0: {}
+
+  groq-sdk@1.6.0: {}
 
   has-property-descriptors@1.0.2:
     dependencies:

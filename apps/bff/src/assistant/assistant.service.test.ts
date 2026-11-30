@@ -4,15 +4,12 @@ import { GraphQLError } from 'graphql';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createMetrics } from '../metrics.js';
 import { silentLogger } from '../test-utils/fixtures.js';
-import {
-  AssistantService,
-  SATURATED_MESSAGE,
-  toContents,
-  toFunctionDeclaration,
-} from './assistant.service.js';
+import { AssistantService, SATURATED_MESSAGE, toMessages } from './assistant.service.js';
 import type { AssistantOptions, AskInput } from './assistant.service.js';
-import type { ChatModel, GenerateParams, ModelTurn } from './gemini.js';
+import { toContents, toFunctionDeclaration } from './gemini.js';
 import type { McpConnector, McpSession, McpTool } from './mcp.js';
+import { toToolSpec } from './provider.js';
+import type { ChatModel, GenerateParams, ModelTurn } from './provider.js';
 import { SYSTEM_PROMPT } from './prompt.js';
 import { SlidingWindowRateLimiter } from './rate-limiter.js';
 
@@ -35,21 +32,27 @@ const TOOLS: McpTool[] = [
 ];
 
 const text = (t: string): ModelTurn => ({
-  content: { role: 'model', parts: [{ text: t }] },
-  functionCalls: [],
+  native: { provider: 'gemini', value: { role: 'model', parts: [{ text: t }] } },
+  toolCalls: [],
   text: t,
   modelVersion: 'gemini-test-001',
 });
 
 const call = (name: string, args: Record<string, unknown>, id?: string): ModelTurn => ({
-  content: {
-    role: 'model',
-    parts: [{ functionCall: { name, args, ...(id && { id }) }, thoughtSignature: 'sig' }],
+  native: {
+    provider: 'gemini',
+    value: {
+      role: 'model',
+      parts: [{ functionCall: { name, args, ...(id && { id }) }, thoughtSignature: 'sig' }],
+    },
   },
-  functionCalls: [{ name, args, ...(id && { id }) }],
+  toolCalls: [{ name, args, ...(id && { id }) }],
   text: '',
   modelVersion: 'gemini-test-001',
 });
+
+/** Lo que recibiría Gemini con los mensajes de una llamada (traducción del proveedor). */
+const geminiContents = (p: GenerateParams): Content[] => toContents(p.messages);
 
 function fakeSession(overrides: Partial<McpSession> = {}) {
   return {
@@ -71,13 +74,14 @@ function setup(
   const mcp: McpConnector & { connect: ReturnType<typeof vi.fn> } = {
     connect: vi.fn(async () => session),
   };
-  // Copia de los contenidos en cada llamada (el arreglo se sigue modificando después).
+  // Copia de los mensajes en cada llamada (el arreglo se sigue modificando después).
   const seen: GenerateParams[] = [];
   let i = 0;
   const model: ChatModel & { generate: ReturnType<typeof vi.fn> } = {
+    provider: 'gemini',
     model: 'gemini-test',
     generate: vi.fn(async (p: GenerateParams) => {
-      seen.push({ ...p, contents: structuredClone(p.contents) });
+      seen.push({ ...p, messages: structuredClone(p.messages) });
       const t = turns[Math.min(i++, turns.length - 1)]!;
       return typeof t === 'function' ? t(p) : t;
     }),
@@ -127,10 +131,7 @@ describe('AssistantService', () => {
     });
     expect(seen[0]!.systemInstruction).toBe(SYSTEM_PROMPT);
     expect(seen[0]!.forceText).toBe(false);
-    expect(seen[0]!.functionDeclarations.map((d) => d.name)).toEqual([
-      'ver_submission',
-      'ver_problema',
-    ]);
+    expect(seen[0]!.tools.map((d) => d.name)).toEqual(['ver_submission', 'ver_problema']);
     expect(session.close).toHaveBeenCalled();
   });
 
@@ -152,7 +153,7 @@ describe('AssistantService', () => {
       toolCalls: [{ name: 'ver_submission', arguments: '{"id":"s1"}', isError: false }],
     });
     expect(session.callTool).toHaveBeenCalledWith('ver_submission', { id: 's1' });
-    const second = seen[1]!.contents as Content[];
+    const second = geminiContents(seen[1]!);
     expect(second.map((c) => c.role)).toEqual(['user', 'model', 'user', 'model', 'user']);
     // Se devuelve el contenido del modelo tal cual (con la thought signature).
     expect(second[3]!.parts![0]).toMatchObject({ thoughtSignature: 'sig' });
@@ -176,7 +177,7 @@ describe('AssistantService', () => {
       [
         {
           ...call('ver_submission', { id: 's9' }),
-          functionCalls: [
+          toolCalls: [
             { name: 'ver_submission', args: { id: 's9' } },
             { name: 'ver_problema', args: {} },
             { name: 'borrar_todo', args: {} },
@@ -192,9 +193,9 @@ describe('AssistantService', () => {
       { name: 'ver_problema', arguments: '{}', isError: true },
       { name: 'borrar_todo', arguments: '{}', isError: true },
     ]);
-    const responses = (seen[1]!.contents.at(-1) as Content).parts!.map(
-      (p) => p.functionResponse?.response,
-    );
+    const responses = geminiContents(seen[1]!)
+      .at(-1)!
+      .parts!.map((p) => p.functionResponse?.response);
     expect(responses).toEqual([
       { error: 'La submission s9 no existe.' },
       { error: 'No se pudo consultar la herramienta en este momento.' },
@@ -268,7 +269,11 @@ describe('AssistantService', () => {
         history: ['a', 'b', 'c'].map((content) => ({ role: 'USER' as const, content })),
       }),
     );
-    expect(seen[0]!.contents.map((c) => c.parts![0]!.text)).toEqual(['b', 'c', 'm']);
+    expect(seen[0]!.messages.map((m) => (m.role === 'user' ? m.text : m.role))).toEqual([
+      'b',
+      'c',
+      'm',
+    ]);
   });
 
   it('MCP caído → UNAVAILABLE', async () => {
@@ -313,7 +318,7 @@ describe('AssistantService', () => {
 
 describe('conversiones', () => {
   it('tool del MCP → function declaration sin $schema', () => {
-    expect(toFunctionDeclaration(TOOLS[0]!)).toEqual({
+    expect(toFunctionDeclaration(toToolSpec(TOOLS[0]!))).toEqual({
       name: 'ver_submission',
       description: 'Detalle de una submission',
       parametersJsonSchema: {
@@ -322,13 +327,13 @@ describe('conversiones', () => {
         required: ['id'],
       },
     });
-    expect(toFunctionDeclaration({ name: 'x', inputSchema: { type: 'object' } }).description).toBe(
-      '',
-    );
+    expect(
+      toFunctionDeclaration(toToolSpec({ name: 'x', inputSchema: { type: 'object' } })).description,
+    ).toBe('');
   });
 
   it('historial → contenidos de Gemini', () => {
-    expect(toContents([{ role: 'ASSISTANT', content: 'a' }], 'b')).toEqual([
+    expect(toContents(toMessages([{ role: 'ASSISTANT', content: 'a' }], 'b'))).toEqual([
       { role: 'model', parts: [{ text: 'a' }] },
       { role: 'user', parts: [{ text: 'b' }] },
     ]);
@@ -359,9 +364,10 @@ describe('AssistantService: resiliencia ante errores de Gemini', () => {
     /** Copia de los contenidos de cada llamada (el arreglo se sigue modificando después). */
     const seen: Content[][] = [];
     const model = {
+      provider: 'gemini' as const,
       model: name,
       generate: vi.fn(async (p: GenerateParams): Promise<ModelTurn> => {
-        seen.push(structuredClone(p.contents));
+        seen.push(structuredClone(toContents(p.messages)));
         const step = steps[Math.min(i++, steps.length - 1)]!;
         if (step instanceof Error) throw step;
         return typeof step === 'function' ? step(p) : step;
@@ -403,8 +409,8 @@ describe('AssistantService: resiliencia ante errores de Gemini', () => {
     await expect(service.ask(input())).resolves.toEqual({ message: 'listo', toolCalls: [] });
     expect(primary.generate).toHaveBeenCalledTimes(2);
     expect(
-      await metrics.registry.getSingleMetricAsString('assistant_gemini_retries_total'),
-    ).toContain('model="principal",reason="503",service="bff"} 1');
+      await metrics.registry.getSingleMetricAsString('assistant_model_retries_total'),
+    ).toContain('provider="gemini",model="principal",reason="503",service="bff"} 1');
   });
 
   it('reintenta ante 429 y responde', async () => {
@@ -444,8 +450,8 @@ describe('AssistantService: resiliencia ante errores de Gemini', () => {
     const sent = backup.seen[0]!;
     expect(sent.at(-1)!.parts![0]!.functionResponse!.name).toBe('ver_submission');
     expect(
-      await metrics.registry.getSingleMetricAsString('assistant_gemini_fallbacks_total'),
-    ).toContain('from="principal",to="respaldo",service="bff"} 1');
+      await metrics.registry.getSingleMetricAsString('assistant_model_fallbacks_total'),
+    ).toContain('provider="gemini",from="principal",to="respaldo",service="bff"} 1');
   });
 
   it('si todos los modelos fallan: UNAVAILABLE con el mensaje de proveedor saturado', async () => {

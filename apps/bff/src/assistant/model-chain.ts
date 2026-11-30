@@ -1,14 +1,18 @@
 import type { Logger } from '../logger.js';
 import type { Metrics } from '../metrics.js';
-import type { ChatModel, GenerateParams, ModelTurn } from './gemini.js';
+import type { ChatModel, GenerateParams, ModelFailure, ModelTurn } from './provider.js';
+import { PROVIDER_LABELS } from './provider.js';
 
-/** Reintentos ante errores transitorios de Gemini (por modelo). */
+/** Reintentos ante errores transitorios del proveedor de IA (por modelo). */
 export interface RetryPolicy {
   /** Reintentos por modelo, sin contar el primer intento (0 = pasar directo al respaldo). */
   maxRetries: number;
   /** Base del backoff exponencial: el reintento `n` espera alrededor de `base · 2^n`. */
   baseDelayMs: number;
-  /** Tope de una espera. Si Gemini pide esperar más (RetryInfo), se pasa al siguiente modelo. */
+  /**
+   * Tope de una espera. Si el proveedor pide esperar más (`RetryInfo` de Gemini, `retry-after`
+   * de Groq), se pasa al siguiente modelo.
+   */
   maxDelayMs: number;
 }
 
@@ -18,11 +22,7 @@ export const DEFAULT_RETRY_POLICY: RetryPolicy = {
   maxDelayMs: 8_000,
 };
 
-export type GeminiFailure =
-  | { kind: 'transient'; reason: string; retryAfterMs?: number }
-  | { kind: 'permanent'; reason: string };
-
-/** 408 y 429 (cuota / saturación) y los 5xx que Google documenta como reintentables. */
+/** 408 y 429 (cuota / saturación) y los 5xx que Google y Groq documentan como reintentables. */
 const TRANSIENT_STATUS = new Set([408, 429, 500, 502, 503, 504]);
 
 /** Códigos de error de red de Node / undici (fetch). */
@@ -71,18 +71,44 @@ export function parseRetryDelayMs(message: string): number | undefined {
 }
 
 /**
- * Clasifica un error de `generateContent`. `@google/genai` lanza `ApiError` (con `status`) ante
- * una respuesta HTTP de error y deja pasar el error de `fetch` ante un problema de red
- * (`TypeError: fetch failed` con el código en `cause`). Lo desconocido es permanente: no se
- * reintenta algo que no sabemos si sirve repetir.
+ * Header `retry-after-ms` o `retry-after` (segundos o fecha HTTP) de un error con `headers`
+ * (`groq-sdk` guarda los headers de la respuesta en el `APIError`).
  */
-export function classifyGeminiError(err: unknown): GeminiFailure {
+export function retryAfterFromHeaders(
+  headers: unknown,
+  now: number = Date.now(),
+): number | undefined {
+  if (typeof (headers as { get?: unknown } | null)?.get !== 'function') return undefined;
+  const get = (name: string): string | null => (headers as Headers).get(name);
+  const ms = Number(get('retry-after-ms') ?? NaN);
+  if (Number.isFinite(ms) && ms >= 0) return Math.round(ms);
+  const value = get('retry-after');
+  if (value === null || value.trim() === '') return undefined;
+  const seconds = Number(value);
+  if (Number.isFinite(seconds) && seconds >= 0) return Math.round(seconds * 1000);
+  const date = Date.parse(value);
+  return Number.isNaN(date) ? undefined : Math.max(0, date - now);
+}
+
+/**
+ * Clasifica un error del SDK del proveedor. `@google/genai` y `groq-sdk` lanzan un error con
+ * `status` ante una respuesta HTTP de error; ante un problema de red, `@google/genai` deja pasar
+ * el error de `fetch` (`TypeError: fetch failed` con el código en `cause`). El tiempo de espera
+ * pedido por el proveedor sale del `RetryInfo` de Gemini (en el cuerpo) o del header
+ * `retry-after` (Groq). Lo desconocido es permanente: no se reintenta algo que no sabemos si
+ * sirve repetir.
+ */
+export function classifyModelError(err: unknown): ModelFailure {
   const status =
     typeof err === 'object' && err !== null ? (err as { status?: unknown }).status : undefined;
   if (typeof status === 'number') {
     if (!TRANSIENT_STATUS.has(status)) return { kind: 'permanent', reason: String(status) };
     const message = err instanceof Error ? err.message : '';
-    const retryAfterMs = status === 429 ? parseRetryDelayMs(message) : undefined;
+    const retryAfterMs =
+      status === 429 || status === 503
+        ? (retryAfterFromHeaders((err as { headers?: unknown }).headers) ??
+          (status === 429 ? parseRetryDelayMs(message) : undefined))
+        : undefined;
     return {
       kind: 'transient',
       reason: String(status),
@@ -107,7 +133,7 @@ export class ModelsExhaustedError extends Error {
     readonly lastReason: string,
     options?: ErrorOptions,
   ) {
-    super(`Gemini no respondió con ningún modelo (${models.join(', ')})`, options);
+    super(`El proveedor de IA no respondió con ningún modelo (${models.join(', ')})`, options);
   }
 }
 
@@ -137,7 +163,7 @@ export interface ModelChainOptions {
   /** Instante (ms epoch) en que vence el presupuesto total de la pregunta. */
   deadline: number;
   logger: Logger;
-  metrics?: Pick<Metrics, 'assistantGeminiRetries' | 'assistantGeminiFallbacks'>;
+  metrics?: Pick<Metrics, 'assistantModelRetries' | 'assistantModelFallbacks'>;
   now?: () => number;
   random?: () => number;
   sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
@@ -174,6 +200,11 @@ export class ModelChain implements ChatModel {
     return this.opts.models[this.index]!.model;
   }
 
+  /** Proveedor del modelo actual. */
+  get provider(): ChatModel['provider'] {
+    return this.opts.models[this.index]!.provider;
+  }
+
   /** Espera antes del reintento `attempt` (0 = primer reintento); `undefined` = no esperar. */
   delayFor(attempt: number, retryAfterMs: number | undefined): number | undefined {
     const { baseDelayMs, maxDelayMs } = this.opts.policy;
@@ -202,10 +233,14 @@ export class ModelChain implements ChatModel {
       }
       this.index++;
       this.fallbacks++;
-      metrics?.assistantGeminiFallbacks.inc({ from: current.model, to: next.model });
+      metrics?.assistantModelFallbacks.inc({
+        provider: current.provider,
+        from: current.model,
+        to: next.model,
+      });
       logger.warn(
-        { from: current.model, to: next.model, reason },
-        'Gemini sigue fallando; se pasa al modelo de respaldo',
+        { provider: current.provider, from: current.model, to: next.model, reason },
+        `${PROVIDER_LABELS[current.provider]} sigue fallando; se pasa al modelo de respaldo`,
       );
     }
   }
@@ -225,7 +260,9 @@ export class ModelChain implements ChatModel {
         return { turn: await current.generate(params) };
       } catch (err) {
         if (params.signal.aborted) throw err;
-        const failure = classifyGeminiError(err);
+        const failure = current.classifyError
+          ? current.classifyError(err)
+          : classifyModelError(err);
         if (failure.kind === 'permanent') throw err;
         const { reason } = failure;
         if (attempt >= policy.maxRetries) return { reason, error: err };
@@ -234,10 +271,20 @@ export class ModelChain implements ChatModel {
           return { reason, error: err };
         }
         this.retries++;
-        metrics?.assistantGeminiRetries.inc({ model: current.model, reason });
+        metrics?.assistantModelRetries.inc({
+          provider: current.provider,
+          model: current.model,
+          reason,
+        });
         logger.warn(
-          { model: current.model, reason, attempt: attempt + 1, delayMs },
-          'error transitorio de Gemini; se reintenta',
+          {
+            provider: current.provider,
+            model: current.model,
+            reason,
+            attempt: attempt + 1,
+            delayMs,
+          },
+          `error transitorio de ${PROVIDER_LABELS[current.provider]}; se reintenta`,
         );
         await this.sleep(delayMs, params.signal);
       }

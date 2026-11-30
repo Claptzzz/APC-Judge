@@ -5,8 +5,8 @@ export interface Metrics {
   registry: Registry;
   eventsProcessed: Counter<'topic' | 'status'>;
   assistantRequests: Counter<'outcome'>;
-  assistantGeminiRetries: Counter<'model' | 'reason'>;
-  assistantGeminiFallbacks: Counter<'from' | 'to'>;
+  assistantModelRetries: Counter<'provider' | 'model' | 'reason'>;
+  assistantModelFallbacks: Counter<'provider' | 'from' | 'to'>;
 }
 
 export function createMetrics(opts: { defaultMetrics?: boolean } = {}): Metrics {
@@ -27,16 +27,16 @@ export function createMetrics(opts: { defaultMetrics?: boolean } = {}): Metrics 
       labelNames: ['outcome'],
       registers: [registry],
     }),
-    assistantGeminiRetries: new Counter({
-      name: 'assistant_gemini_retries_total',
-      help: 'Reintentos de llamadas a Gemini por errores transitorios, por modelo y motivo (código HTTP o network)',
-      labelNames: ['model', 'reason'],
+    assistantModelRetries: new Counter({
+      name: 'assistant_model_retries_total',
+      help: 'Reintentos de llamadas al proveedor de IA por errores transitorios, por proveedor, modelo y motivo (código HTTP o network)',
+      labelNames: ['provider', 'model', 'reason'],
       registers: [registry],
     }),
-    assistantGeminiFallbacks: new Counter({
-      name: 'assistant_gemini_fallbacks_total',
-      help: 'Cambios a un modelo de respaldo de Gemini tras agotar los reintentos',
-      labelNames: ['from', 'to'],
+    assistantModelFallbacks: new Counter({
+      name: 'assistant_model_fallbacks_total',
+      help: 'Cambios a un modelo de respaldo del proveedor de IA tras agotar los reintentos',
+      labelNames: ['provider', 'from', 'to'],
       registers: [registry],
     }),
   };

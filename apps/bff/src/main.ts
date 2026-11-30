@@ -1,7 +1,7 @@
 import 'reflect-metadata';
 import { createApp } from './app.js';
 import { AssistantService } from './assistant/assistant.service.js';
-import { GeminiChatModel } from './assistant/gemini.js';
+import { createChatModels, describeProvider } from './assistant/factory.js';
 import { HttpMcpConnector } from './assistant/mcp.js';
 import { JwtVerifier } from './auth/jwt-verifier.js';
 import { ConfigError, loadConfig } from './config.js';
@@ -54,12 +54,19 @@ async function bootstrap() {
     metrics,
   });
 
-  const { gemini, model, fallbackModels, disabledReason } = config.assistant;
-  if (!gemini) logger.warn({ reason: disabledReason }, 'asistente deshabilitado');
-  else logger.info({ model, fallbackModels }, 'asistente habilitado');
+  const { provider, setting, disabledReason } = config.assistant;
+  const models = createChatModels(provider, config.assistant.timeoutMs);
+  if (!provider) {
+    logger.warn({ assistantProvider: setting, reason: disabledReason }, 'asistente deshabilitado');
+  } else {
+    logger.info(
+      { assistantProvider: setting, ...describeProvider(provider) },
+      'asistente habilitado',
+    );
+  }
   const assistant = new AssistantService({
-    model: gemini ? new GeminiChatModel(gemini, model) : undefined,
-    fallbackModels: gemini ? fallbackModels.map((m) => new GeminiChatModel(gemini, m)) : [],
+    model: models?.model,
+    fallbackModels: models?.fallbackModels ?? [],
     retry: config.assistant.retry,
     mcp: new HttpMcpConnector(config.assistant.mcpUrl),
     logger: logger.child({ component: 'assistant' }),
@@ -86,7 +93,7 @@ async function bootstrap() {
       {
         port: config.port,
         kafkaGroupId: config.kafka.groupId,
-        assistant: gemini ? { mode: gemini.mode, model } : 'deshabilitado',
+        assistant: provider ? { provider: provider.name, model: provider.model } : 'deshabilitado',
       },
       'bff listo',
     );

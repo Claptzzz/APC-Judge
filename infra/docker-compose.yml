@@ -447,8 +447,13 @@ services:
       # el contenedor queda el group anterior vacío en Kafka: `pnpm kafka:clean-bff-groups`.
       BFF_KAFKA_GROUP_ID: ${BFF_KAFKA_GROUP_ID:-bff}
       MCP_URL: http://mcp:4100/mcp
-      # Gemini: se toman del .env del host, sin valores por defecto. Sin GEMINI_API_KEY (ni
-      # Vertex AI) el BFF arranca igual y askAssistant responde ASSISTANT_DISABLED.
+      # Proveedor de IA del asistente (gemini, groq o auto) y Groq: se toman del .env del host,
+      # sin valores por defecto para la key. Sin ningún proveedor configurado el BFF arranca
+      # igual y askAssistant responde ASSISTANT_DISABLED.
+      ASSISTANT_PROVIDER: ${ASSISTANT_PROVIDER:-auto}
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      GROQ_MODEL: ${GROQ_MODEL:-}
+      # Gemini: se toman del .env del host, sin valores por defecto para la key.
       GOOGLE_GENAI_USE_VERTEXAI: ${GOOGLE_GENAI_USE_VERTEXAI:-false}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       GOOGLE_CLOUD_PROJECT: ${GOOGLE_CLOUD_PROJECT:-}
